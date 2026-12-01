@@ -1,6 +1,6 @@
 import { Client, CrmConsumption, Invoice, Payment } from "../models";
 import { CustomError } from "../errors/customError.error";
-import { periodLabelEs } from "../utils/date.util";
+import { periodLabelEs, startOfDay } from "../utils/date.util";
 import { paymentSubmissionService } from "./paymentSubmission.service";
 import { stripeService } from "./stripe.service";
 
@@ -183,7 +183,8 @@ async function getEstadoPagos(): Promise<EstadoPagoWorkspace[]> {
 
   return clients.map((c) => {
     const facturas = facturasPor.get(String(c._id)) || [];
-    const vencidas = facturas.filter((f) => OPEN_STATUSES.includes(f.status) && new Date(f.dueDate) <= now);
+    // Vencida desde el día siguiente al vencimiento, igual que el estado "overdue" de Finanzas: el mismo día no es mora (falsos rojos en el semáforo de Metrics, 1 dic).
+    const vencidas = facturas.filter((f) => OPEN_STATUSES.includes(f.status) && startOfDay(new Date(f.dueDate)) < startOfDay(now));
     const deuda = Number(vencidas.reduce((acc, f) => acc + Math.max(f.amount - (f.paidAmount || 0), 0), 0).toFixed(2));
     const delMes = facturas.filter((f) => f.period === currentPeriod);
     const excepcion =
