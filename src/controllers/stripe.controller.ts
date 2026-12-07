@@ -66,6 +66,7 @@ export const fichaCliente = asyncHandler(async (req: AuthRequest, res: Response)
 
 export const mantenimiento = asyncHandler(async (req: AuthRequest, res: Response) => {
   const aplicar = req.body?.aplicar === true;
+  if (aplicar && req.user?.role !== "superadmin") throw new CustomError("Aplicar el mantenimiento es solo de superadmin; ver el reporte sí puedes.", 403);
   const que = param(req, "que");
   if (que === "cargos-en-referencia") return void res.status(200).json(await stripeMantenimientoService.cargosEnReferencia(aplicar));
   if (que === "recargas-crm") return void res.status(200).json(await stripeMantenimientoService.recargasComoPago(aplicar, req.user));
