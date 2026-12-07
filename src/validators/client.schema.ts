@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { ARCHIVE_REASONS, BILLING_TYPES, CLIENT_SERVICES, PAYMENT_METHODS } from "../types/finance.types";
-import { booleanish, dateSchema, objectIdSchema, paginationSchema } from "./common.schema";
+import { booleanish, dayDateSchema as dateSchema, objectIdSchema, paginationSchema } from "./common.schema";
+import { primerPagoSchema } from "../services/client.alta.service";
 
 const dayOfMonth = z.number().int().min(1).max(31).nullable();
 
@@ -57,6 +58,13 @@ export const createClientSchema = z.object({
   endDate: dateSchema.nullable().optional(),
   stripeCustomerId: z.string().trim().optional(),
   stripeSubscriptionId: z.string().trim().optional(),
+});
+
+/** Alta: el primer pago (CONTRATO 1) se valida a fondo en client.alta.service. */
+export const createClientWithPaymentSchema = createClientSchema.extend({
+  primerPago: primerPagoSchema.optional(),
+  /** "stripe" cuando se crea desde la bandeja con un cargo de Stripe. */
+  origen: z.enum(["ui", "stripe"]).optional(),
 });
 
 export const updateClientSchema = createClientSchema.partial();

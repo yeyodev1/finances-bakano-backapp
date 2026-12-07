@@ -9,6 +9,7 @@ import { cloudinaryService } from "./cloudinary.service";
 import { emailService } from "./email.service";
 import { metricsService } from "./metrics.service";
 import { repartir } from "./payment.allocation";
+import { stripeService } from "./stripe.service";
 
 const RECEIPT_FOLDER = "bakano-finanzas/comprobantes";
 const OPEN_STATUSES = ["pending", "partial", "overdue"];
@@ -32,6 +33,62 @@ export interface RegisterPaymentInput {
   registeredByName?: string;
   /** Los backfills masivos no deben disparar un correo por cada cargo histórico. */
   skipEmail?: boolean;
+  /** El cobro ya está cubierto y la persona confirmó que igual entra (saldo a favor). */
+  confirmarExceso?: boolean;
+}
+
+const STRIPE_REF = /^(ch|py|pi)_[A-Za-z0-9]+$/;
+
+/**
+ * Id del cargo de Stripe de un pago: el explícito o el escrito en la referencia
+ * (pagos registrados a mano con método stripe). Un pi_ se resuelve a su ch_ para
+ * que el webhook lo reconozca y no lo registre dos veces.
+ */
+export async function cargoStripeDe(input: {
+  stripeChargeId?: string;
+  reference?: string;
+  method?: string;
+}): Promise<string | undefined> {
+  if (input.stripeChargeId) return input.stripeChargeId;
+  const ref = input.reference?.trim();
+  if (input.method !== "stripe" || !ref || !STRIPE_REF.test(ref)) return undefined;
+  if (!ref.startsWith("pi_")) return ref;
+  try {
+    return (await stripeService.getChargeIdFromPaymentIntent(ref)) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Pago ya registrado con ese cargo, sea como id del cargo o como referencia. */
+export function pagoConCargo(chargeIds: string | string[]) {
+  const ids = (Array.isArray(chargeIds) ? chargeIds : [chargeIds]).filter(Boolean);
+  return Payment.findOne({ $or: [{ stripeChargeId: { $in: ids } }, { reference: { $in: ids } }] });
+}
+
+/** Lo ya pagado de un cobro, para explicar por qué un pago nuevo lo pasaría. */
+export async function detalleExceso(invoice: IInvoice, amount: number) {
+  const pagos = await Payment.find({ invoiceId: invoice._id }).sort({ paidAt: 1 }).lean();
+  const saldo = Number(Math.max(invoice.amount - (invoice.paidAmount || 0), 0).toFixed(2));
+  const lista = pagos
+    .map((p) => "$" + p.amount + " el " + p.paidAt.toISOString().slice(0, 10) + " (" + p.method + (p.reference ? " " + p.reference : "") + ")")
+    .join(", ");
+  const parte = invoice.splitLabel ? " (" + invoice.splitLabel + ")" : "";
+  return {
+    mensaje:
+      "El cobro de " + invoice.period + parte + " de " + invoice.clientName + " es de $" + invoice.amount +
+      " y ya tiene $" + (invoice.paidAmount || 0) + " pagados" + (lista ? ": " + lista : "") + ". " +
+      "Este pago de $" + amount + " lo pasaría por $" + Number((amount - saldo).toFixed(2)) + ". " +
+      "¿Es un cobro duplicado? Si de verdad es otro pago, confírmalo como saldo a favor o aplícalo al mes siguiente.",
+    pagos: pagos.map((p) => ({
+      id: String(p._id),
+      monto: p.amount,
+      fecha: p.paidAt,
+      metodo: p.method,
+      referencia: p.reference || null,
+    })),
+    saldo,
+  };
 }
 
 export interface PaymentListQuery {
@@ -99,11 +156,21 @@ async function register(input: RegisterPaymentInput, user?: JwtPayload) {
   const client = await Client.findById(invoice.clientId);
   if (!client) throw new CustomError("Cliente no encontrado", 404);
 
-  if (input.stripeChargeId) {
-    const existing = await Payment.findOne({ stripeChargeId: input.stripeChargeId });
+  const stripeChargeId = await cargoStripeDe(input);
+  if (stripeChargeId) {
+    const existing = await pagoConCargo(stripeChargeId);
     if (existing) {
-      throw new CustomError(`El cargo de Stripe ${input.stripeChargeId} ya está registrado`, 409);
+      throw new CustomError(
+        `El cargo de Stripe ${stripeChargeId} ya está registrado (${existing.clientName}, $${existing.amount}, ${existing.paidAt.toISOString().slice(0, 10)})`,
+        409
+      );
     }
+  }
+
+  // Nunca pagar de más un cobro sin que alguien lo confirme: así entraban los cobros duplicados.
+  if (invoice.paidAmount + amount > invoice.amount + 0.009 && !input.confirmarExceso) {
+    const d = await detalleExceso(invoice, amount);
+    throw new CustomError(d.mensaje, 409, { codigo: "PAGO_EN_EXCESO", detalle: d });
   }
 
   let receiptUrl = input.receiptUrl;
@@ -134,7 +201,7 @@ async function register(input: RegisterPaymentInput, user?: JwtPayload) {
     receiptUrl,
     receiptPublicId,
     source: input.source || "manual",
-    stripeChargeId: input.stripeChargeId,
+    stripeChargeId,
     grossAmount: input.grossAmount,
     feeAmount: input.feeAmount,
     registeredBy: user?._id,

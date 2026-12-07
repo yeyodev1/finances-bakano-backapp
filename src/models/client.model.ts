@@ -75,6 +75,20 @@ export interface IClientLifecycleEntry {
   byName?: string;
 }
 
+/** Primer pago con que se dio de alta (CONTRATO 1). */
+export type PrimerPago =
+  | { tipo: "stripe"; stripeChargeId: string }
+  | { tipo: "manual"; monto: number; fecha: string; metodo: string; referencia?: string }
+  | { tipo: "acuerdo"; fecha: string; monto: number }
+  | { tipo: "cortesia"; motivo: string };
+
+export interface IClientAlta {
+  creadoPor: { userId?: string | null; nombre: string; email?: string | null };
+  creadoEn: Date;
+  origen: "ui" | "mcp" | "stripe";
+  primerPago: PrimerPago & { aplicado?: string; monto?: number; fecha?: string; metodo?: string; referencia?: string };
+}
+
 export interface IClient extends Document {
   _id: mongoose.Types.ObjectId;
   name: string;
@@ -180,6 +194,7 @@ export interface IClient extends Document {
   stripeSubscriptionId?: string;
 
   createdBy?: mongoose.Types.ObjectId;
+  alta?: IClientAlta | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -319,6 +334,8 @@ const clientSchema = new Schema<IClient>(
     stripeSubscriptionId: { type: String, default: null },
 
     createdBy: { type: Schema.Types.ObjectId, ref: "User" },
+    /** Quién lo dio de alta, desde dónde y con qué primer pago (acuerdo o cortesía). */
+    alta: { type: Schema.Types.Mixed, default: null },
   },
   { timestamps: true, versionKey: false }
 );

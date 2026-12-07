@@ -119,7 +119,8 @@ export const mcpPlazo = asyncHandler(async (req: Request, res: Response) => {
 });
 
 export const mcpCrearCliente = asyncHandler(async (req: Request, res: Response) => {
-  res.status(200).json(await mcpService.crearCliente(actorEmail(req), req.body || {}, esSuperadminMetrics(req)));
+  const fuente = String(req.headers["x-finance-source"] || "");
+  res.status(200).json(await mcpService.crearCliente(actorEmail(req), req.body || {}, esSuperadminMetrics(req), fuente));
 });
 
 export const mcpMontos = asyncHandler(async (req: Request, res: Response) => {

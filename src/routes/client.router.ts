@@ -11,7 +11,7 @@ import {
   backfillSchema,
   clientCategorySchema,
   clientListSchema,
-  createClientSchema,
+  createClientWithPaymentSchema,
   grantAccessSchema,
   lifecycleDatesSchema,
   linkWorkspaceSchema,
@@ -32,7 +32,7 @@ clientRouter.get("/", validate(clientListSchema, "query"), clientController.list
 clientRouter.get("/stats", clientController.stats);
 clientRouter.get("/archived", clientController.listArchived);
 clientRouter.get("/access-overrides", clientController.listAccessOverrides);
-clientRouter.post("/", canWrite, validate(createClientSchema), clientController.create);
+clientRouter.post("/", canWrite, validate(createClientWithPaymentSchema), clientController.create);
 clientRouter.post("/sync-workspace-images", canWrite, clientController.syncWorkspaceImages);
 
 // Las rutas de categoría van ANTES de "/:id" o Express tomaría "categories" como id.

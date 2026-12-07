@@ -2,9 +2,9 @@ import { Router } from "express";
 import * as stripeController from "../controllers/stripe.controller";
 import { authMiddleware } from "../middlewares/auth.middleware";
 import { toHandler } from "../utils/expressHandler.util";
-import { requireStaff } from "../middlewares/role.middleware";
+import { requireStaff, requireSuperadmin } from "../middlewares/role.middleware";
 import { validate } from "../middlewares/validate.middleware";
-import { importChargesSchema, linkCustomerSchema } from "../validators/stripe.schema";
+import { asignarSchema, descartarSchema, importChargesSchema, linkCustomerSchema } from "../validators/stripe.schema";
 
 // El webhook NO va acá: necesita el body crudo y se monta directo en app.ts.
 
@@ -15,6 +15,16 @@ const stripeRouter = Router();
 stripeRouter.use(auth);
 
 stripeRouter.get("/status", stripeController.status);
+
+// Cobros de Stripe: buscador, bandeja por asignar y ficha del cliente.
+stripeRouter.get("/buscar", canWrite, stripeController.buscar);
+stripeRouter.get("/por-asignar", canWrite, stripeController.porAsignar);
+stripeRouter.get("/por-asignar/contar", stripeController.contarPorAsignar);
+stripeRouter.post("/asignar", canWrite, validate(asignarSchema), stripeController.asignar);
+stripeRouter.post("/por-asignar/:chargeId/descartar", canWrite, validate(descartarSchema), stripeController.descartar);
+stripeRouter.get("/cliente/:clientId", stripeController.fichaCliente);
+// Limpiezas de una sola vez (ver por defecto, aplicar=true escribe). Nunca tocan Stripe.
+stripeRouter.post("/mantenimiento/:que", requireSuperadmin, stripeController.mantenimiento);
 stripeRouter.get("/import/customers", canWrite, stripeController.listCustomers);
 stripeRouter.post(
   "/import/link",

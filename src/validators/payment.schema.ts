@@ -30,4 +30,6 @@ export const registerPaymentSchema = z.object({
   method: z.enum(PAYMENT_METHODS).optional(),
   reference: z.string().trim().optional(),
   notes: z.string().trim().optional(),
+  /** Multipart lo manda como string. */
+  confirmarExceso: z.union([z.boolean(), z.enum(["true", "false"])]).optional(),
 });

@@ -15,7 +15,9 @@ export class ErrorHandler {
       this.notifySlack(message, status, error).catch(() => {});
     }
 
-    res.status(status).json({ message });
+    // `codigo` deja al front reaccionar (p. ej. pedir confirmación de un pago en exceso).
+    const codigo = error?.details?.codigo;
+    res.status(status).json(codigo ? { message, codigo, detalle: error.details.detalle } : { message });
   }
 
   private async notifySlack(message: string, status: number, error: any) {

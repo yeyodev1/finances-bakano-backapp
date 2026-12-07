@@ -1,9 +1,9 @@
 import { Types } from "mongoose";
-import { AuditLog, Client, IClient, Invoice, Payment, Sale, User } from "../models";
+import { AuditLog, Client, IClient, IInvoice, Invoice, Payment, Sale, User } from "../models";
 import { CustomError } from "../errors/customError.error";
 import { JwtPayload, UserRole } from "../types/AuthRequest";
 import { PAYMENT_METHODS, PaymentMethod } from "../types/finance.types";
-import { isValidPeriod, startOfDay, toPeriod } from "../utils/date.util";
+import { addMonthsToPeriod, isValidPeriod, startOfDay, toPeriod } from "../utils/date.util";
 import { accessStatusFor, accessStatusMap, globalGraceDays, isOverrideActive } from "./access.status.service";
 import { accessService } from "./access.service";
 import { clientWorkspaceService } from "./client.workspace.service";
@@ -14,10 +14,11 @@ import { resolveGraceDays } from "./scheduler.access";
 import { lifetimeRevenueOf } from "./client.lifecycle.service";
 import { dashboardService } from "./dashboard.service";
 import { invoiceGenerationService } from "./invoice.generation.service";
-import { paymentService } from "./payment.service";
+import { detalleExceso, paymentService } from "./payment.service";
 import { elegirCobros, saldoDe, validarSelector } from "./payment.allocation";
 import { receiptUploadService } from "./receiptUpload.service";
 import { facturacionExternaService } from "./facturacionExterna.service";
+import { Creador, EXIGIR_PRIMER_PAGO, clientAltaService } from "./client.alta.service";
 
 /**
  * Bakano Finanzas desde el MCP del equipo (mcp.bakano.ec).
@@ -209,6 +210,10 @@ async function registrarPago(
     mes?: string;
     cobro_id?: string;
     motivo?: string;
+    /** El mes ya está pagado y la persona confirma que es OTRO pago (no un duplicado). */
+    confirmarExceso?: boolean;
+    /** Con confirmarExceso: "mes_siguiente" (adelanta el próximo mes) o "saldo_a_favor" (queda sobre el mes pagado). */
+    aplicar_a?: "mes_siguiente" | "saldo_a_favor";
     confirmar?: boolean;
   },
   baseUrl?: string,
@@ -257,9 +262,30 @@ async function registrarPago(
   let abiertos = eleccion
     ? eleccion.objetivos
     : await Invoice.find({ clientId: c._id, status: { $in: OPEN } }).sort({ dueDate: 1, splitIndex: 1 }).lean();
-  const periodo = toPeriod(fecha);
+  let periodo = toPeriod(fecha);
+  // Sin cobros abiertos y el mes del pago ya cubierto: casi siempre es un pago duplicado.
+  // No se registra sin que la persona lo confirme y diga a dónde va (pedido de Diego, 7 dic 2026).
+  let saldoAFavor: IInvoice | null = null;
+  if (!eleccion && !abiertos.length) {
+    const delMes = await Invoice.find({ clientId: c._id, period: periodo, status: { $ne: "cancelled" } }).sort({ splitIndex: 1 });
+    const cubierto = delMes.find((i) => i.status === "paid" || i.status === "waived");
+    if (cubierto) {
+      const d = await detalleExceso(cubierto, monto);
+      if (!input.confirmarExceso || !input.aplicar_a) {
+        throw new CustomError(
+          d.mensaje + " Si de verdad es otro pago, vuelve a llamar con confirmarExceso=true y aplicar_a='mes_siguiente' o 'saldo_a_favor'.",
+          409,
+          { codigo: "PAGO_EN_EXCESO", detalle: d }
+        );
+      }
+      if (input.aplicar_a === "mes_siguiente") periodo = addMonthsToPeriod(periodo, 1);
+      else saldoAFavor = cubierto;
+    }
+  }
   let plan: string;
-  if (eleccion) {
+  if (saldoAFavor) {
+    plan = `El cobro de ${saldoAFavor.period} ya estaba pagado: se registra igual como SALDO A FAVOR sobre ese cobro (confirmado por ${quien.payload.name}).`;
+  } else if (eleccion) {
     plan =
       `Se aplica SOLO a ${abiertos.map((i) => `${i.period}${i.splitLabel ? ` ${i.splitLabel}` : ""} ($${dinero(saldoDe(i))} pendiente)`).join(", ")}, no al cobro abierto más viejo.` +
       (eleccion.reactivar.length ? ` El cobro está ANULADO: se reactiva con motivo "${motivo}" y queda en el historial.` : "");
@@ -292,6 +318,22 @@ async function registrarPago(
   };
   if (!input.confirmar) {
     return { paraConfirmar: resumenPago, siguiente: "Muéstraselo a la persona. Si confirma, vuelve a llamar con confirmar=true." };
+  }
+
+  if (saldoAFavor) {
+    const { payment } = await paymentService.register(
+      {
+        invoiceId: String(saldoAFavor._id),
+        amount: monto,
+        paidAt: fecha,
+        method: input.metodo,
+        reference: referencia,
+        notes: [input.notas?.trim(), "Saldo a favor confirmado desde el MCP"].filter(Boolean).join(" · "),
+        confirmarExceso: true,
+      },
+      quien.payload
+    );
+    return { listo: true, ...resumenPago, aplicado: [{ invoiceId: String(saldoAFavor._id), period: saldoAFavor.period, amount: monto, paymentId: String(payment._id) }] };
   }
 
   if (!abiertos.length) {
@@ -597,6 +639,13 @@ async function plazo(
   return { listo: true, cliente: c.name, cobro: cobro.period, venceAhora: nueva, seBloqueaEl: corte, accesoAbiertoHasta: abierto, motivo };
 }
 
+function describirPago(p: { tipo: string; monto?: number; metodo?: string; fecha?: string; referencia?: string; motivo?: string }): string {
+  if (p.tipo === "cortesia") return "Cortesía (sin pago): " + p.motivo;
+  if (p.tipo === "acuerdo") return "Acuerdo: paga $" + p.monto + " el " + p.fecha + " (queda el cobro pendiente con esa fecha)";
+  if (p.tipo === "stripe") return "Stripe: cargo " + p.referencia + " de $" + p.monto + " del " + p.fecha + " (se vincula su perfil y se aplica al cobro de ese mes)";
+  return "Pago registrado: $" + p.monto + " el " + p.fecha + " por " + p.metodo + (p.referencia ? " (ref. " + p.referencia + ")" : "");
+}
+
 /**
  * Alta de un cliente, igual que "Nuevo cliente" de la plataforma: solo el
  * cliente, cuánto paga y qué día (no registra venta ni genera cobro). Si se da
@@ -619,9 +668,14 @@ async function crearCliente(
     notas?: string;
     workspaceId?: string;
     workspaceName?: string;
+    /** CONTRATO 1: cómo pagó (stripe | manual | acuerdo | cortesia). */
+    primerPago?: unknown;
+    /** Nombre de quien lo crea (Metrics); el correo debe ser el mismo del actor. */
+    creadoPor?: { nombre?: string; email?: string };
     confirmar?: boolean;
   },
-  superadminMetrics = false
+  superadminMetrics = false,
+  fuente?: string
 ) {
   const quien = await escritor(email, superadminMetrics);
   const nombre = String(input.nombre || "").trim();
@@ -641,6 +695,29 @@ async function crearCliente(
     const ocupado = await Client.findOne({ workspaceId: input.workspaceId }).lean();
     if (ocupado) throw new CustomError(`Ese entorno ya está vinculado al cliente "${ocupado.name}" en Finanzas.`, 409);
   }
+  // Venta cerrada en la agenda de Metrics (sin pago todavía): queda como acuerdo de pago por el monto
+  // de la venta con fecha de hoy, así el cobro pendiente se ve y se persigue. Nunca un alta sin nada.
+  const primerPago =
+    input.primerPago ?? (fuente === "metrics-venta" && monto > 0 ? { tipo: "acuerdo", fecha: clientAltaService.hoyEc(), monto } : undefined);
+  if (EXIGIR_PRIMER_PAGO && !primerPago) {
+    throw new CustomError(
+      "Falta el primer pago: stripe_cargo (ch_ de Stripe), o pago_monto + pago_fecha + pago_metodo + pago_referencia, o acuerdo_fecha, o motivo_cortesia (solo superadmin).",
+      400
+    );
+  }
+  const correoActor = quien.payload.email.toLowerCase();
+  const creador: Creador = {
+    userId: quien.payload._id || null,
+    nombre:
+      input.creadoPor?.nombre && input.creadoPor.email?.toLowerCase() === correoActor
+        ? input.creadoPor.nombre
+        : quien.payload.name || correoActor,
+    email: correoActor,
+    esSuperadmin: quien.role === "superadmin" || superadminMetrics,
+  };
+  const validado = primerPago
+    ? await clientAltaService.validarPrimerPago(primerPago, creador, { amount: monto, billingType: input.tipo_cobro, name: nombre })
+    : null;
   const tipoTexto = input.tipo_cobro === "monthly" ? "cada mes" : input.tipo_cobro === "special" ? "pago único / a convenir" : "no paga";
   const plan = {
     cliente: nombre,
@@ -649,7 +726,8 @@ async function crearCliente(
     entorno: input.workspaceId ? `${input.workspaceName ?? input.workspaceId} (se vincula el existente)` : "NO se dio: Finanzas crea un entorno NUEVO en Metrics con ese nombre",
     contacto: [input.contacto_nombre, input.contacto_correo, input.contacto_telefono].filter(Boolean).join(" · ") || null,
     parecidosEnFinanzas: parecidos.map((c) => c.name),
-    nota: "No registra venta ni genera el cobro: el pago se registra después con finanzas_registrar_pago (crea el cobro del mes si no hay).",
+    primerPago: validado ? describirPago(validado.resumen) : "SIN primer pago",
+    creadoPor: creador.nombre + " (" + creador.email + ")",
   };
   if (!input.confirmar) return { paraConfirmar: plan, siguiente: "Muéstraselo a la persona. Si confirma, vuelve a llamar con confirmar=true." };
 
@@ -668,9 +746,15 @@ async function crearCliente(
       notes: [input.notas?.trim(), `Creado desde el MCP por ${quien.payload.name}`].filter(Boolean).join(" · "),
       ...(input.workspaceId ? { workspaceId: input.workspaceId, workspaceName: input.workspaceName, workspaceLinkedAt: new Date() } : {}),
     } as Partial<IClient>,
-    quien.payload._id
+    { quien: creador, origen: "mcp", primerPago }
   );
-  return { listo: true, ...fila(c), id: String(c._id) };
+  return {
+    listo: true,
+    ...fila(c),
+    id: String(c._id),
+    primerPago: (c.get("primerPagoResultado") as string | null) ?? null,
+    stripeVinculado: (c.get("stripeVinculado") as string | null) ?? null,
+  };
 }
 
 /**

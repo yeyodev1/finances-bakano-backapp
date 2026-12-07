@@ -19,6 +19,7 @@ import { invoiceGenerationService } from "./invoice.generation.service";
 import { metricsService } from "./metrics.service";
 import { toPeriod } from "../utils/date.util";
 import { saleLinkService } from "./sale.link.service";
+import { Creador, EXIGIR_PRIMER_PAGO, aplicarPrimerPago, armarAlta, autoVincularAlCrear, validarPrimerPago } from "./client.alta.service";
 
 export type ArchivedFilter = "true" | "false" | "all";
 
@@ -164,20 +165,51 @@ async function pushService(client: IClient): Promise<void> {
   await metricsService.setWorkspaceService(client.workspaceId, METRICS_SERVICE[client.service]);
 }
 
-async function create(input: Partial<IClient>, userId?: string) {
+export interface AltaInput {
+  /** Quién lo crea: usuario de Finanzas o persona del MCP. */
+  quien?: Creador;
+  origen?: "ui" | "mcp" | "stripe";
+  primerPago?: unknown;
+}
+
+async function create(rawInput: Partial<IClient> & { primerPago?: unknown; origen?: string }, alta: AltaInput = {}) {
+  const { primerPago: primerPagoBody, origen: origenBody, ...rest } = rawInput;
+  const input = rest as Partial<IClient>;
   const exists = await Client.findOne({ name: input.name });
   if (exists) throw new CustomError("Ya existe un cliente con ese nombre", 409);
 
+  const primerPago = alta.primerPago ?? primerPagoBody;
+  const quien: Creador = alta.quien || { nombre: "Sistema", esSuperadmin: false };
+  if (EXIGIR_PRIMER_PAGO && !primerPago) {
+    throw new CustomError(
+      "Falta cómo pagó: un pago de Stripe, un pago registrado (monto, fecha y referencia), un acuerdo con fecha o una cortesía (solo superadmin).",
+      400
+    );
+  }
+  // Se valida ANTES de crear nada: un cargo ya usado o una referencia repetida no dejan un alta a medias.
+  const validado = primerPago ? await validarPrimerPago(primerPago, quien, { amount: input.amount, billingType: input.billingType, name: input.name }) : null;
+  const origen = alta.origen || (origenBody === "stripe" ? "stripe" : "ui");
+
   await resolveOwnerName(input);
   await resolveCategoryName(input);
-  const client = await Client.create({ ...input, createdBy: userId });
+  const client = await Client.create({ ...input, createdBy: quien.userId || undefined, alta: armarAlta(quien, origen, validado) });
 
   // Espacio de trabajo en métricas. Sin él no hay logo, ni corte por mora, ni
   // nada que mostrarle al cliente: crearlo a mano después se olvidaba. Si ya
   // existe uno con ese nombre se reutiliza en vez de duplicarlo.
   if (!client.workspaceId) {
     try {
-      const result = await metricsService.createWorkspace(client.name);
+      const result = await metricsService.createWorkspace(
+        client.name,
+        validado
+          ? {
+              origen: "finanzas",
+              creadoPor: { nombre: quien.nombre, email: quien.email || null },
+              finanzasClienteId: String(client._id),
+              pago: validado.resumen,
+            }
+          : undefined
+      );
       if (result?.workspace?._id) {
         client.workspaceId = String(result.workspace._id);
         client.workspaceName = result.workspace.name ?? client.name;
@@ -196,6 +228,26 @@ async function create(input: Partial<IClient>, userId?: string) {
 
   await pushService(client);
 
+  // Primer pago con el entorno ya creado (así Metrics recibe el aviso de arranque).
+  // Si algo falla aquí el cliente ya existe: se dice en la respuesta para registrarlo a mano.
+  let primerPagoResultado: string | null = null;
+  if (validado) {
+    try {
+      primerPagoResultado = await aplicarPrimerPago(client, validado, quien.userId ? { _id: quien.userId, name: quien.nombre, email: quien.email || "" } : { name: quien.nombre });
+    } catch (error) {
+      primerPagoResultado = `No se pudo registrar el primer pago: ${(error as Error).message}. Regístralo desde Cobros.`;
+      console.error(`[clients] Primer pago de ${client.name}:`, (error as Error).message);
+    }
+  }
+  let stripeVinculado: string | null = null;
+  try {
+    stripeVinculado = await autoVincularAlCrear(client);
+  } catch (error) {
+    console.error(`[clients] No se pudo buscar el Stripe de ${client.name}:`, (error as Error).message);
+  }
+  client.set("primerPagoResultado", primerPagoResultado, { strict: false });
+  client.set("stripeVinculado", stripeVinculado, { strict: false });
+
   // Regla acordada con ventas: en Clientes solo se agrega el cliente (cuánto
   // paga y qué día). El alta NO registra una venta ni genera el cobro del mes:
   // la venta se registra únicamente en Ventas → Registrar venta, y el cobro
@@ -208,7 +260,7 @@ async function create(input: Partial<IClient>, userId?: string) {
   // no se suman por partida doble con los cobros del cliente.
   let linkedSales = 0;
   try {
-    linkedSales = await saleLinkService.linkOpenSalesToClient(client, userId);
+    linkedSales = await saleLinkService.linkOpenSalesToClient(client, quien.userId || undefined);
   } catch (error) {
     console.error(
       `[clients] No se pudieron enlazar las ventas de ${client.name}:`,
@@ -228,7 +280,7 @@ async function update(id: string, input: Partial<IClient>) {
     if (exists) throw new CustomError("Ya existe un cliente con ese nombre", 409);
   }
 
-  const forbidden = ["_id", "createdAt", "updatedAt", "createdBy"];
+  const forbidden = ["_id", "createdAt", "updatedAt", "createdBy", "alta", "primerPago", "origen"];
   forbidden.forEach((key) => delete (input as Record<string, unknown>)[key]);
 
   await resolveOwnerName(input);
