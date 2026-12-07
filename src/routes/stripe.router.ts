@@ -2,7 +2,7 @@ import { Router } from "express";
 import * as stripeController from "../controllers/stripe.controller";
 import { authMiddleware } from "../middlewares/auth.middleware";
 import { toHandler } from "../utils/expressHandler.util";
-import { requireStaff, requireSuperadmin } from "../middlewares/role.middleware";
+import { requireStaff } from "../middlewares/role.middleware";
 import { validate } from "../middlewares/validate.middleware";
 import { asignarSchema, descartarSchema, importChargesSchema, linkCustomerSchema } from "../validators/stripe.schema";
 
@@ -24,7 +24,8 @@ stripeRouter.post("/asignar", canWrite, validate(asignarSchema), stripeControlle
 stripeRouter.post("/por-asignar/:chargeId/descartar", canWrite, validate(descartarSchema), stripeController.descartar);
 stripeRouter.get("/cliente/:clientId", stripeController.fichaCliente);
 // Limpiezas de una sola vez (ver por defecto, aplicar=true escribe). Nunca tocan Stripe.
-stripeRouter.post("/mantenimiento/:que", requireSuperadmin, stripeController.mantenimiento);
+// Ver lo puede quien cobra; aplicar (escribe) es solo de superadmin: lo revisa el controlador.
+stripeRouter.post("/mantenimiento/:que", canWrite, stripeController.mantenimiento);
 stripeRouter.get("/import/customers", canWrite, stripeController.listCustomers);
 stripeRouter.post(
   "/import/link",
