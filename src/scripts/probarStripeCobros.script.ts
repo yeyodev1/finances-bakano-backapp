@@ -8,6 +8,7 @@ import { esRecargaCrm } from "../services/crmConsumption.service";
 import { sugerir } from "../services/stripe.cobros.service";
 import { primerPagoSchema } from "../services/client.alta.service";
 import { periodoEc } from "../utils/date.util";
+import { parteReferencia, repartir } from "../services/payment.allocation";
 import { dayDateSchema } from "../validators/common.schema";
 
 // 1. Recarga CRM vs mensualidad (casos reales del Stripe de Bakano, dic 2026).
@@ -63,6 +64,13 @@ no({ tipo: "manual", monto: 400, fecha: "06/12/2026", metodo: "transferencia" })
 no({ tipo: "manual", monto: 400, fecha: "2026-12-06", metodo: "stripe" });
 no({ tipo: "cortesia", motivo: "" });
 no({ tipo: "regalo" });
+
+// 6. Cargo que cubre un cobro dividido (La Capilla 125 + 125): se reparte y solo la parte 1 lleva el ch_.
+const partes = repartir([{ period: "2026-12", status: "pending", amount: 125 }, { period: "2026-12", status: "pending", amount: 125 }] as never[], 250);
+assert.deepEqual(partes.map((p) => p.parte), [125, 125]);
+assert.equal(parteReferencia("ch_1", 2), "parte 2 de ch_1");
+assert.equal(parteReferencia("TRX-9", 2), "TRX-9", "referencias que no son de Stripe se repiten igual");
+assert.equal(/^(ch|pi|py)_/.test(parteReferencia("ch_1", 2)), false, "la parte 2 no se confunde con otro cargo");
 
 async function idempotencia() {
   if (!env.dbUri) return console.log("probar:stripe sin DB_URI: se salta la idempotencia");

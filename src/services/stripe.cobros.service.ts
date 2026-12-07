@@ -9,6 +9,7 @@ import { crmConsumptionService, esRecargaCrm, mensualidadesDe } from "./crmConsu
 import { dispatch } from "./email.dispatch";
 import { invoiceGenerationService } from "./invoice.generation.service";
 import { detalleExceso, pagoConCargo, paymentService } from "./payment.service";
+import { parteReferencia, repartir } from "./payment.allocation";
 import { stripeImportService } from "./stripe.import.service";
 import { StripeChargeRow, StripeSubscriptionSummary, stripeService } from "./stripe.service";
 
@@ -155,28 +156,44 @@ async function aplicarCargo(
   }
 
   const saldo = dinero(objetivo.amount - (objetivo.paidAmount || 0));
+  // Cobro dividido (p. ej. 125 + 125) y Stripe cobra el mes entero: se reparte entre las partes abiertas del mes.
+  let partes = [{ cobro: objetivo, parte: cargo.monto }];
   if (cargo.monto > saldo + 0.009 && opts.destino !== "saldo_a_favor") {
-    const d = await detalleExceso(objetivo, cargo.monto);
-    return { tipo: "duplicado", detalle: d.mensaje, periodo: objetivo.period, pagos: d.pagos };
+    const abiertos = opts.invoiceIdHint
+      ? [objetivo]
+      : (await Invoice.find({ clientId: client._id, period: objetivo.period }).sort({ splitIndex: 1 })).filter((c) => OPEN.includes(c.status));
+    const totalAbierto = dinero(abiertos.reduce((a, c) => a + Math.max(c.amount - (c.paidAmount || 0), 0), 0));
+    if (cargo.monto > totalAbierto + 0.009) {
+      const d = await detalleExceso(objetivo, cargo.monto);
+      return { tipo: "duplicado", detalle: d.mensaje, periodo: objetivo.period, pagos: d.pagos };
+    }
+    partes = repartir(abiertos, cargo.monto);
   }
 
-  const { payment } = await paymentService.register(
-    {
-      invoiceId: String(objetivo._id),
-      amount: cargo.monto,
-      paidAt: cargo.fecha,
-      method: "stripe",
-      reference: cargo.id,
-      stripeChargeId: cargo.id,
-      source: "stripe",
-      notes: [cargo.descripcion, opts.destino === "saldo_a_favor" ? "Saldo a favor (confirmado)" : null].filter(Boolean).join(" · ") || undefined,
-      receiptUrl: cargo.reciboUrl || undefined,
-      registeredByName: opts.registradoPor,
-      confirmarExceso: opts.destino === "saldo_a_favor",
-    },
-    opts.actor
-  );
-  return { tipo: "pago", detalle: `${client.name}: $${cargo.monto} aplicado al cobro de ${objetivo.period}.`, paymentId: String(payment._id), periodo: objetivo.period };
+  const notas = [cargo.descripcion, opts.destino === "saldo_a_favor" ? "Saldo a favor (confirmado)" : null].filter(Boolean).join(" · ") || undefined;
+  let primero: string | null = null;
+  for (const [i, { cobro, parte }] of partes.entries()) {
+    const { payment } = await paymentService.register(
+      {
+        invoiceId: String(cobro._id),
+        amount: parte,
+        paidAt: cargo.fecha,
+        method: "stripe",
+        // El id del cargo es único: va solo en la primera parte; las demás lo nombran sin repetirlo.
+        reference: i === 0 ? cargo.id : parteReferencia(cargo.id, i + 1),
+        stripeChargeId: i === 0 ? cargo.id : undefined,
+        source: "stripe",
+        notes: notas,
+        receiptUrl: cargo.reciboUrl || undefined,
+        registeredByName: opts.registradoPor,
+        confirmarExceso: opts.destino === "saldo_a_favor",
+      },
+      opts.actor
+    );
+    primero = primero || String(payment._id);
+  }
+  const meses = partes.length > 1 ? `las ${partes.length} partes del cobro de ${objetivo.period}` : `el cobro de ${objetivo.period}`;
+  return { tipo: "pago", detalle: `${client.name}: $${cargo.monto} aplicado a ${meses}.`, paymentId: primero as string, periodo: objetivo.period };
 }
 
 /** Correo interno (nada al cliente) cuando un cargo parece cobrar dos veces el mismo mes. */

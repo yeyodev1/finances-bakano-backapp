@@ -8,7 +8,7 @@ import { startOfDay } from "../utils/date.util";
 import { cloudinaryService } from "./cloudinary.service";
 import { emailService } from "./email.service";
 import { metricsService } from "./metrics.service";
-import { repartir } from "./payment.allocation";
+import { parteReferencia, repartir } from "./payment.allocation";
 import { stripeService } from "./stripe.service";
 
 const RECEIPT_FOLDER = "bakano-finanzas/comprobantes";
@@ -418,14 +418,14 @@ async function settle(
 
   const applied: Array<{ invoiceId: string; period: string; amount: number; paymentId: string }> = [];
 
-  for (const { cobro: invoice, parte: portion } of repartir(open, remaining)) {
+  for (const [i, { cobro: invoice, parte: portion }] of repartir(open, remaining).entries()) {
     const registrado = await register(
       {
         invoiceId: invoice._id.toString(),
         amount: portion,
         paidAt: input.paidAt,
         method: input.method,
-        reference: input.reference,
+        reference: input.reference && i > 0 ? parteReferencia(input.reference, i + 1) : input.reference,
         notes: input.notes,
       },
       user

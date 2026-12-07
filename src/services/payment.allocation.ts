@@ -20,6 +20,14 @@ export function saldoDe(c: CobroLike): number {
   return Math.max(c.amount - (c.paidAmount || 0), 0);
 }
 
+/**
+ * Referencia de la parte N (N >= 2) de un pago repartido. El ch_ de Stripe es único por pago,
+ * así que las demás partes lo nombran sin empezar por "ch_" (no se confunden con otro cargo).
+ */
+export function parteReferencia(referencia: string, n: number): string {
+  return /^(ch|pi|py)_/.test(referencia) ? `parte ${n} de ${referencia}` : referencia;
+}
+
 /** Reparte el monto en el orden dado (el más viejo primero), sin pasarse del saldo de cada cobro. */
 export function repartir<T extends CobroLike>(cobros: T[], monto: number): Array<{ cobro: T; parte: number }> {
   const out: Array<{ cobro: T; parte: number }> = [];
