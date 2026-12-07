@@ -44,8 +44,8 @@ export const buscar = asyncHandler(async (req: AuthRequest, res: Response) => {
   res.status(200).json(await stripeCobrosService.buscar(String(req.query.q || "")));
 });
 
-export const porAsignar = asyncHandler(async (_req: AuthRequest, res: Response) => {
-  res.status(200).json(await stripeCobrosService.porAsignar());
+export const porAsignar = asyncHandler(async (req: AuthRequest, res: Response) => {
+  res.status(200).json(await stripeCobrosService.porAsignar(Number(req.query.pagina) || 1));
 });
 
 export const contarPorAsignar = asyncHandler(async (_req: AuthRequest, res: Response) => {

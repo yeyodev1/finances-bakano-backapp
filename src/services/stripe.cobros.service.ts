@@ -378,8 +378,47 @@ export function sugerir(
   return out.sort((a, b) => b.rango - a.rango || b.score - a.score || a.nombre.localeCompare(b.nombre)).slice(0, max);
 }
 
-/** La bandeja: cargos cobrados que no se pudieron aplicar solos (sin cliente o posible duplicado). */
-async function porAsignar() {
+// shortcut: caché por instancia (Vercel reusa lambdas tibias), 10 min; si un reembolso tarda en verse, pasar a guardar el cargo en el evento.
+const cacheCargos = new Map<string, { t: number; cargo: StripeChargeRow | null; lineas: string[] }>();
+async function cargoConLineas(id: string) {
+  const hit = cacheCargos.get(id);
+  if (hit && Date.now() - hit.t < 10 * 60 * 1000) return hit;
+  let cargo: StripeChargeRow | null = null;
+  let lineas: string[] = [];
+  try {
+    cargo = await stripeService.getCharge(id);
+    lineas = await stripeService.chargeLines(cargo.paymentIntentId);
+  } catch {
+    // Sin respuesta de Stripe el item sale igual (sin monto) y no se guarda en caché.
+    return { t: 0, cargo, lineas };
+  }
+  const v = { t: Date.now(), cargo, lineas };
+  cacheCargos.set(id, v);
+  return v;
+}
+
+/** map con a lo sumo `n` llamadas a la vez: Stripe corta con 429 si se le piden cientos juntas. */
+async function enTandas<T, R>(lista: T[], n: number, fn: (x: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(lista.length);
+  let i = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(n, lista.length) }, async () => {
+      while (i < lista.length) {
+        const k = i++;
+        out[k] = await fn(lista[k]);
+      }
+    })
+  );
+  return out;
+}
+
+const POR_PAGINA = 40;
+
+/**
+ * La bandeja: cargos cobrados que no se pudieron aplicar solos (sin cliente o posible duplicado).
+ * Primero los posibles duplicados, luego del más nuevo al más viejo, de a 40 por página.
+ */
+async function porAsignar(pagina = 1) {
   const eventos = await StripeEvent.find({ outcome: "unmatched", stripeChargeId: { $nin: [null, ""] } })
     .sort({ createdAt: -1 })
     .lean();
@@ -392,23 +431,22 @@ async function porAsignar() {
     CrmConsumption.find({ stripeChargeId: { $in: ids } }).select("stripeChargeId").lean(),
   ]);
   const aplicados = new Set<string>([...pagos.flatMap((p) => [p.stripeChargeId, p.reference]), ...crms.map((c) => c.stripeChargeId)].filter(Boolean) as string[]);
-  const pendientes = ids.filter((id) => !aplicados.has(id));
+  const todos = ids
+    .filter((id) => !aplicados.has(id))
+    .sort((a, b) => Number(porCargo.get(b)!.motivo === "posible_duplicado") - Number(porCargo.get(a)!.motivo === "posible_duplicado"));
+  const perfiles = new Set(todos.map((id) => cusDe(porCargo.get(id)!)).filter(Boolean)).size;
+  const paginas = Math.max(1, Math.ceil(todos.length / POR_PAGINA));
+  const pag = Math.min(Math.max(1, Math.floor(pagina) || 1), paginas);
+  const pendientes = todos.slice((pag - 1) * POR_PAGINA, pag * POR_PAGINA);
 
   const clientes = (await Client.find({ isArchived: { $ne: true } })
     .select("name contactName contactEmail amount splits stripeCustomerId stripeCustomerIds")
     .lean()) as unknown as ClienteLigero[];
 
-  const items = await Promise.all(
-    pendientes.map(async (id) => {
+  const items = await enTandas(pendientes, 4, async (id) => {
       const evento = porCargo.get(id)!;
-      let cargo: StripeChargeRow | null = null;
-      try {
-        cargo = await stripeService.getCharge(id);
-      } catch {
-        cargo = null;
-      }
+      const { cargo, lineas } = await cargoConLineas(id);
       if (cargo && (cargo.estado !== "succeeded" || cargo.reembolsado)) return null;
-      const lineas = cargo ? await stripeService.chargeLines(cargo.paymentIntentId) : [];
       const duplicadoDe = evento.motivo === "posible_duplicado" && evento.clientId ? clientes.find((c) => String(c._id) === String(evento.clientId)) : null;
       const sugerencias = cargo ? sugerir(cargo, clientes) : [];
       if (duplicadoDe && !sugerencias.some((s) => s.clientId === String(duplicadoDe._id))) {
@@ -424,7 +462,7 @@ async function porAsignar() {
         fecha: cargo?.fecha ?? evento.createdAt,
         nombre: cargo?.nombre ?? null,
         email: cargo?.email ?? null,
-        customerId: cargo?.customerId ?? evento.stripeCustomerId ?? null,
+        customerId: cargo?.customerId ?? cusDe(evento),
         descripcion: cargo?.descripcion ?? null,
         producto: lineas.join(" · ") || null,
         esCrm: cargo ? esRecargaCrm({ monto: cargo.monto, textos: [cargo.descripcion, ...lineas], mensualidades: mensualidadesDe(top as IClient | null) }) : false,
@@ -432,10 +470,15 @@ async function porAsignar() {
         stripeUrl: stripeUrl(id),
         sugerencias: sugerencias.slice(0, 3).map(({ rango: _r, ...s }) => s),
       };
-    })
-  );
+  });
   const lista = items.filter(Boolean);
-  return { total: lista.length, items: lista };
+  // total = cargos pendientes en toda la bandeja; items = los de esta página (sin reembolsados).
+  return { total: todos.length, perfiles, pagina: pag, paginas, porPagina: POR_PAGINA, items: lista };
+}
+
+/** El cus_ del evento: los nuevos lo guardan, los viejos solo lo traen en el detalle. */
+function cusDe(e: { stripeCustomerId?: string | null; detail?: string | null }) {
+  return e.stripeCustomerId || e.detail?.match(/cus_[A-Za-z0-9]+/)?.[0] || null;
 }
 
 /** Solo cuántos hay, para el contador del menú (sin llamar a Stripe). */
@@ -488,7 +531,13 @@ async function detallePerfil(perfil: { id: string; nombre: string; email: string
 
 /** Buscador del equipo: perfiles de Stripe por correo o nombre, con a quién están vinculados. */
 async function buscar(q: string) {
-  const perfiles = (await stripeService.searchCustomers(q)).slice(0, 6);
+  // Pegaron un id de cargo (ch_/py_): se busca el perfil que lo pagó.
+  const id = q.trim();
+  let porCargo: string | null = null;
+  if (/^(ch|py)_[A-Za-z0-9]+$/.test(id)) porCargo = (await stripeService.getCharge(id).catch(() => null))?.customerId ?? null;
+  const perfiles = porCargo
+    ? [await stripeService.getCustomer(porCargo)].filter((p): p is NonNullable<typeof p> => Boolean(p))
+    : (await stripeService.searchCustomers(q)).slice(0, 6);
   const ids = perfiles.map((p) => p.id);
   const vinculados = await Client.find({ $or: [{ stripeCustomerId: { $in: ids } }, { stripeCustomerIds: { $in: ids } }] })
     .select("name stripeCustomerId stripeCustomerIds")
