@@ -3,7 +3,7 @@ import { CustomError } from "../errors/customError.error";
 import { JwtPayload } from "../types/AuthRequest";
 import { nameSimilarity } from "../utils/similarity.util";
 import { crmConsumptionService, isCrmCharge } from "./crmConsumption.service";
-import { paymentService } from "./payment.service";
+import { pagoConCargo, paymentService } from "./payment.service";
 import { stripeService, StripeChargeSummary } from "./stripe.service";
 
 /** Debajo de esto la sugerencia es ruido y no se muestra. */
@@ -162,7 +162,7 @@ async function importCharges(clientId: string, user?: JwtPayload) {
   const crmSaved: Array<{ stripeChargeId: string; amount: number; paidAt: Date; description?: string }> = [];
 
   for (const charge of charges) {
-    const exists = await Payment.findOne({ stripeChargeId: charge.stripeChargeId });
+    const exists = await pagoConCargo(charge.stripeChargeId);
     if (exists) {
       skipped.push({ stripeChargeId: charge.stripeChargeId, reason: "Ya importado" });
       continue;
@@ -215,6 +215,7 @@ async function importCharges(clientId: string, user?: JwtPayload) {
       continue;
     }
 
+    try {
     await paymentService.register(
       {
         invoiceId: invoice._id.toString(),
@@ -230,6 +231,11 @@ async function importCharges(clientId: string, user?: JwtPayload) {
       },
       user
     );
+    } catch (error) {
+      // Pagaría de más un cobro (posible duplicado): no se registra solo, queda para revisión.
+      skipped.push({ stripeChargeId: charge.stripeChargeId, reason: (error as Error).message });
+      continue;
+    }
 
     imported.push({
       stripeChargeId: charge.stripeChargeId,

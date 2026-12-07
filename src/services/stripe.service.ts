@@ -79,6 +79,190 @@ async function listCharges(stripeCustomerId: string): Promise<StripeChargeSummar
   return charges.sort((a, b) => a.paidAt.getTime() - b.paidAt.getTime());
 }
 
+/** Suscripción de Stripe resumida: lo que el equipo y el cliente necesitan ver. */
+export interface StripeSubscriptionSummary {
+  id: string;
+  estado: string;
+  producto: string;
+  monto: number;
+  moneda: string;
+  intervalo: string | null;
+  proximoCobro: Date | null;
+  /** Día del mes en que cobra (hora Ecuador), del ancla de la suscripción. */
+  diaCobro: number | null;
+  tarjeta: { marca: string; ultimos4: string; vence: string } | null;
+}
+
+export interface StripeChargeRow {
+  id: string;
+  monto: number;
+  moneda: string;
+  fecha: Date;
+  estado: string;
+  reembolsado: boolean;
+  descripcion: string | null;
+  paymentIntentId: string | null;
+  customerId: string | null;
+  email: string | null;
+  nombre: string | null;
+  reciboUrl: string | null;
+}
+
+export interface StripeCustomerRow {
+  id: string;
+  nombre: string;
+  email: string | null;
+  telefono: string | null;
+  descripcion: string | null;
+  creado: Date;
+}
+
+const VIVAS = ["active", "trialing", "past_due", "unpaid"];
+const EC_OFFSET_MS = 5 * 3600 * 1000;
+
+function cardOf(pm: Stripe.PaymentMethod | string | null | undefined) {
+  if (!pm || typeof pm === "string" || !pm.card) return null;
+  const { brand, last4, exp_month, exp_year } = pm.card;
+  return { marca: brand, ultimos4: last4, vence: `${String(exp_month).padStart(2, "0")}/${String(exp_year).slice(-2)}` };
+}
+
+function customerRow(c: Stripe.Customer): StripeCustomerRow {
+  return {
+    id: c.id,
+    nombre: c.name || c.email || c.id,
+    email: c.email || null,
+    telefono: c.phone || null,
+    descripcion: c.description || null,
+    creado: new Date(c.created * 1000),
+  };
+}
+
+function chargeRow(ch: Stripe.Charge): StripeChargeRow {
+  const customer = ch.customer && typeof ch.customer !== "string" && !("deleted" in ch.customer && ch.customer.deleted) ? (ch.customer as Stripe.Customer) : null;
+  return {
+    id: ch.id,
+    monto: ch.amount / 100,
+    moneda: ch.currency.toUpperCase(),
+    fecha: new Date(ch.created * 1000),
+    estado: ch.refunded ? "reembolsado" : ch.status,
+    reembolsado: ch.refunded,
+    descripcion: ch.description || null,
+    paymentIntentId: typeof ch.payment_intent === "string" ? ch.payment_intent : ch.payment_intent?.id || null,
+    customerId: typeof ch.customer === "string" ? ch.customer : ch.customer?.id || null,
+    email: customer?.email || ch.billing_details?.email || null,
+    nombre: customer?.name || ch.billing_details?.name || null,
+    reciboUrl: ch.receipt_url || null,
+  };
+}
+
+/** Búsqueda por correo o nombre (Search API) más el match exacto por correo, que no tiene demora de indexado. */
+async function searchCustomers(q: string): Promise<StripeCustomerRow[]> {
+  const stripe = getClient();
+  const term = q.trim().replace(/["\\]/g, "");
+  if (term.length < 3) return [];
+  const found = new Map<string, StripeCustomerRow>();
+  if (term.includes("@")) {
+    for (const c of (await stripe.customers.list({ email: term.toLowerCase(), limit: 10 })).data) found.set(c.id, customerRow(c));
+  }
+  const search = await stripe.customers.search({ query: `email~"${term}" OR name~"${term}"`, limit: 10 });
+  for (const c of search.data) found.set(c.id, customerRow(c));
+  return [...found.values()];
+}
+
+/** Perfiles con ese correo exacto (para vincular solo cuando hay uno). */
+async function customersByEmail(email: string): Promise<StripeCustomerRow[]> {
+  const correo = email.trim().toLowerCase();
+  if (!correo) return [];
+  const { data } = await getClient().customers.list({ email: correo, limit: 10 });
+  return data.map(customerRow);
+}
+
+async function getCustomer(id: string): Promise<StripeCustomerRow | null> {
+  const c = await getClient().customers.retrieve(id);
+  return "deleted" in c && c.deleted ? null : customerRow(c as Stripe.Customer);
+}
+
+const productNames = new Map<string, string>();
+async function productName(stripe: Stripe, product: string | Stripe.Product | Stripe.DeletedProduct | null | undefined) {
+  if (!product) return "Suscripción";
+  if (typeof product !== "string") return "name" in product && product.name ? product.name : "Suscripción";
+  if (!productNames.has(product)) productNames.set(product, (await stripe.products.retrieve(product)).name);
+  return productNames.get(product) as string;
+}
+
+/** Suscripciones vivas del perfil, con producto, monto, próximo cobro, día de cobro y tarjeta. */
+async function listSubscriptions(customerId: string): Promise<StripeSubscriptionSummary[]> {
+  const stripe = getClient();
+  const { data } = await stripe.subscriptions.list({
+    customer: customerId,
+    status: "all",
+    limit: 20,
+    expand: ["data.default_payment_method"],
+  });
+  const vivas = data.filter((s) => VIVAS.includes(s.status));
+  let tarjetaCliente: ReturnType<typeof cardOf> | undefined;
+  const out: StripeSubscriptionSummary[] = [];
+  for (const sub of vivas) {
+    const item = sub.items.data[0];
+    const price = item?.price;
+    let tarjeta = cardOf(sub.default_payment_method as Stripe.PaymentMethod | null);
+    if (!tarjeta) {
+      if (tarjetaCliente === undefined) {
+        const pms = await stripe.paymentMethods.list({ customer: customerId, type: "card", limit: 1 });
+        tarjetaCliente = cardOf(pms.data[0]);
+      }
+      tarjeta = tarjetaCliente;
+    }
+    const anchor = new Date(sub.billing_cycle_anchor * 1000 - EC_OFFSET_MS);
+    out.push({
+      id: sub.id,
+      estado: sub.status,
+      producto: (await Promise.all(sub.items.data.map((i) => productName(stripe, i.price.product)))).join(" + "),
+      monto: sub.items.data.reduce((acc, i) => acc + ((i.price.unit_amount || 0) * (i.quantity || 1)) / 100, 0),
+      moneda: (price?.currency || "usd").toUpperCase(),
+      intervalo: price?.recurring?.interval || null,
+      proximoCobro: item?.current_period_end ? new Date(item.current_period_end * 1000) : null,
+      diaCobro: anchor.getUTCDate(),
+      tarjeta,
+    });
+  }
+  return out;
+}
+
+/** Últimos cargos del perfil, de cualquier estado (el equipo también quiere ver los fallidos). */
+async function recentCharges(customerId: string, limit = 5): Promise<StripeChargeRow[]> {
+  const { data } = await getClient().charges.list({ customer: customerId, limit });
+  return data.map(chargeRow);
+}
+
+async function getCharge(chargeId: string): Promise<StripeChargeRow> {
+  try {
+    return chargeRow(await getClient().charges.retrieve(chargeId, { expand: ["customer"] }));
+  } catch (error) {
+    throw new CustomError(`No encontré el cargo ${chargeId} en Stripe`, 404, error);
+  }
+}
+
+/**
+ * Qué se cobró: las líneas de la factura de Stripe detrás del cargo ("1 × WhatsApp (at $25.00 / month)").
+ * Sirve para distinguir una recarga o plan del CRM de la mensualidad del servicio.
+ */
+async function chargeLines(paymentIntentId: string | null): Promise<string[]> {
+  if (!paymentIntentId) return [];
+  try {
+    const { data } = await getClient().invoicePayments.list({
+      payment: { type: "payment_intent", payment_intent: paymentIntentId },
+      limit: 1,
+      expand: ["data.invoice"],
+    });
+    const invoice = data[0]?.invoice;
+    if (!invoice || typeof invoice === "string" || ("deleted" in invoice && invoice.deleted)) return [];
+    return (invoice as Stripe.Invoice).lines.data.map((l) => l.description || "").filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
 export interface CheckoutSessionInput {
   invoiceId: string;
   clientId: string;
@@ -196,6 +380,13 @@ async function createCardUpdateSession(
 export const stripeService = {
   isConfigured,
   listCustomers,
+  searchCustomers,
+  customersByEmail,
+  getCustomer,
+  listSubscriptions,
+  recentCharges,
+  getCharge,
+  chargeLines,
   listCharges,
   createCheckoutSession,
   createCardUpdateSession,

@@ -9,6 +9,20 @@ export function toPeriod(date: Date = new Date()): string {
   return `${y}-${m}`;
 }
 
+/**
+ * Período "YYYY-MM" en hora de Ecuador (UTC-5 fijo, sin horario de verano), sin
+ * depender del TZ del servidor: en Vercel corre en UTC y un cargo del 30 a las 21:00
+ * caía en el mes siguiente.
+ */
+export function periodoEc(date: Date): string {
+  return new Date(date.getTime() - 5 * 3600 * 1000).toISOString().slice(0, 7);
+}
+
+/** Día del calendario (AAAA-MM-DD) a mediodía de Ecuador: es el mismo día en UTC y en Ecuador. */
+export function diaEcAFecha(dia: string): Date {
+  return new Date(`${dia}T12:00:00-05:00`);
+}
+
 export function parsePeriod(period: string): { year: number; month: number } {
   const [y, m] = period.split("-").map(Number);
   if (!y || !m || m < 1 || m > 12) {

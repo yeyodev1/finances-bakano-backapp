@@ -167,8 +167,17 @@ function unwrap<T>(payload: unknown): T {
  * Crea el espacio del cliente en métricas. El endpoint es idempotente: si ya
  * existía uno con ese nombre lo devuelve y responde `created: false`.
  */
+/** CONTRATO 2: quién dio de alta el entorno desde Finanzas y con qué pago. Metrics lo guarda en el workspace. */
+export interface AltaEntorno {
+  origen: "finanzas";
+  creadoPor: { nombre: string; email?: string | null };
+  finanzasClienteId: string;
+  pago: { tipo: string; monto?: number; metodo?: string; fecha?: string; referencia?: string; motivo?: string };
+}
+
 async function createWorkspace(
-  name: string
+  name: string,
+  alta?: AltaEntorno
 ): Promise<{ workspace: MetricsWorkspace; created: boolean } | null> {
   if (!isConfigured()) {
     console.warn("[metrics] No configurado; no se crea el espacio");
@@ -176,7 +185,7 @@ async function createWorkspace(
   }
 
   try {
-    const res = await request(() => getClient().post(BASE_PATH, { name }));
+    const res = await request(() => getClient().post(BASE_PATH, alta ? { name, alta } : { name }));
     const data = res.data as { workspace?: MetricsWorkspace; created?: boolean };
     const workspace = unwrap<MetricsWorkspace>(data) ?? data.workspace;
     if (!workspace?._id) return null;

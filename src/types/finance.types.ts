@@ -56,6 +56,7 @@ export const INVOICE_STATUSES = [
 export type InvoiceStatus = (typeof INVOICE_STATUSES)[number];
 
 export const EMAIL_TYPES = [
+  "stripe_duplicate",
   "payment_registered",
   "reminder_before_due",
   "overdue_alert",

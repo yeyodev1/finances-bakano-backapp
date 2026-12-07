@@ -1,13 +1,8 @@
 import Stripe from "stripe";
-import { AuditLog, Client, Invoice, Payment, StripeEvent } from "../models";
+import { AuditLog, Client, IClient, StripeEvent } from "../models";
 import { StripeEventOutcome } from "../models/stripeEvent.model";
-import { paymentService } from "./payment.service";
 import { stripeService } from "./stripe.service";
-import { crmConsumptionService, isCrmCharge } from "./crmConsumption.service";
-import { invoiceGenerationService } from "./invoice.generation.service";
-import { startOfDay, toPeriod } from "../utils/date.util";
-
-const OPEN_STATUSES = ["pending", "partial", "overdue"];
+import { stripeCobrosService } from "./stripe.cobros.service";
 
 interface ChargeContext {
   stripeChargeId: string | null;
@@ -29,7 +24,7 @@ async function record(
   event: Stripe.Event,
   outcome: StripeEventOutcome,
   detail?: string,
-  extra?: { stripeChargeId?: string; paymentId?: unknown }
+  extra?: { stripeChargeId?: string; paymentId?: unknown; motivo?: string; clientId?: unknown; stripeCustomerId?: string | null }
 ) {
   try {
     await StripeEvent.create({
@@ -39,6 +34,9 @@ async function record(
       detail,
       stripeChargeId: extra?.stripeChargeId,
       paymentId: extra?.paymentId,
+      motivo: extra?.motivo ?? null,
+      clientId: extra?.clientId ?? null,
+      stripeCustomerId: extra?.stripeCustomerId ?? null,
       processedAt: new Date(),
     });
   } catch (error) {
@@ -100,22 +98,31 @@ async function resolveClient(ctx: ChargeContext) {
   return null;
 }
 
+/**
+ * Aplica un cargo cobrado. Nunca registra dos veces: dedupe por id del cargo (como
+ * stripeChargeId o referencia) y, si el mes ya estaba cubierto, el cargo queda en la
+ * bandeja como "posible cobro duplicado" con aviso interno a financiero@bakano.ec.
+ */
 async function applyCharge(event: Stripe.Event, ctx: ChargeContext) {
   if (ctx.amount <= 0) {
     return record(event, "skipped", "Monto cero");
   }
-
-  if (ctx.stripeChargeId) {
-    const existing = await Payment.findOne({ stripeChargeId: ctx.stripeChargeId });
-    if (existing) {
-      return record(event, "skipped", "El cargo ya tenía un pago registrado", {
-        stripeChargeId: ctx.stripeChargeId,
-        paymentId: existing._id,
-      });
-    }
+  if (!ctx.stripeChargeId) {
+    return record(event, "skipped", "Sin id de cargo: llega aparte como charge.succeeded");
   }
 
-  const client = await resolveClient(ctx);
+  const ya = await stripeCobrosService.yaAplicado(ctx.stripeChargeId);
+  if (ya) {
+    return record(event, "skipped", `El cargo ya estaba registrado como ${ya}`, { stripeChargeId: ctx.stripeChargeId });
+  }
+
+  const cargo = await stripeService.getCharge(ctx.stripeChargeId);
+
+  let client: IClient | null = await resolveClient(ctx);
+  if (!client && ctx.stripeCustomerId) {
+    // Correo del perfil = correo de contacto de UN solo cliente activo: se vincula solo.
+    client = await stripeCobrosService.autoVincularPorCorreo(ctx.stripeCustomerId, cargo.email);
+  }
   if (!client) {
     await AuditLog.create({
       action: "stripe.charge_unmatched",
@@ -132,148 +139,34 @@ async function applyCharge(event: Stripe.Event, ctx: ChargeContext) {
     return record(
       event,
       "unmatched",
-      `Cliente de Stripe sin vincular (${ctx.stripeCustomerId || "sin customer"}). Vincúlalo y reimporta.`,
-      { stripeChargeId: ctx.stripeChargeId || undefined }
+      `Cliente de Stripe sin vincular (${ctx.stripeCustomerId || "sin customer"}). Asígnalo en la bandeja de Stripe.`,
+      { stripeChargeId: ctx.stripeChargeId, motivo: "sin_cliente", stripeCustomerId: ctx.stripeCustomerId }
     );
   }
 
-  // Cargos chicos = recargas del CRM (GoHighLevel): nunca se aplican a un cobro, aunque haya uno abierto.
-  if (isCrmCharge(ctx.amount) && ctx.stripeChargeId) {
-    const saved = await crmConsumptionService.record({
-      clientId: client._id,
-      clientName: client.name,
-      stripeCustomerId: ctx.stripeCustomerId,
-      stripeChargeId: ctx.stripeChargeId,
-      amount: ctx.amount,
-      currency: ctx.currency,
-      paidAt: ctx.paidAt,
-      description: ctx.description,
-      receiptUrl: ctx.receiptUrl,
-      source: "stripe_webhook",
-    });
-    return record(
-      event,
-      "processed",
-      `${client.name}: ${ctx.amount} ${ctx.currency} guardado como consumo CRM${saved.created ? "" : " (ya existía)"}`,
-      { stripeChargeId: ctx.stripeChargeId }
-    );
-  }
-
-  let invoice = ctx.invoiceIdHint ? await Invoice.findById(ctx.invoiceIdHint) : null;
-  if (!invoice || !OPEN_STATUSES.includes(invoice.status)) {
-    invoice = await Invoice.findOne({ clientId: client._id, status: { $in: OPEN_STATUSES } }).sort({
-      dueDate: 1,
-      splitIndex: 1,
-    });
-  }
-
-  // Venta (cargo grande) sin cobro abierto: se crea el cobro del mes y se registra el pago directo,
-  // igual que finanzas_registrar_pago. Antes de eso se intenta adoptar un pago registrado a mano.
-  if (!invoice && !isCrmCharge(ctx.amount) && ctx.stripeChargeId) {
-    const adopted = await paymentService.adoptStripeCharge({
-      clientId: client._id,
-      stripeChargeId: ctx.stripeChargeId,
-      amount: ctx.amount,
-      paidAt: ctx.paidAt,
-      receiptUrl: ctx.receiptUrl,
-    });
-    if (adopted) {
-      return record(event, "processed", `${client.name}: cargo conciliado con un pago registrado a mano`, {
-        stripeChargeId: ctx.stripeChargeId,
-        paymentId: adopted._id,
-      });
-    }
-    const period = toPeriod(ctx.paidAt);
-    if (client.billingType === "monthly") {
-      await invoiceGenerationService.generateForPeriod(period, { clientIds: [String(client._id)] });
-    } else if (!(await Invoice.findOne({ clientId: client._id, period, splitIndex: 0 }))) {
-      await Invoice.create({
-        clientId: client._id,
-        clientName: client.name,
-        period,
-        splitIndex: 0,
-        amount: ctx.amount,
-        currency: client.currency || ctx.currency,
-        issueDate: ctx.paidAt,
-        dueDate: startOfDay(ctx.paidAt),
-        status: "pending",
-        autoGenerated: false,
-        workspaceId: client.workspaceId || null,
-        notes: "Cobro creado por el webhook de Stripe para registrar la venta",
-      });
-    }
-    invoice = await Invoice.findOne({ clientId: client._id, status: { $in: OPEN_STATUSES } }).sort({
-      dueDate: 1,
-      splitIndex: 1,
-    });
-  }
-
-  if (!invoice) {
-    // ¿La mensualidad ya se registró a mano? Se adopta el cargo en ese pago
-    // (charge id + recibo) en vez de duplicarlo.
-    if (ctx.stripeChargeId) {
-      const adopted = await paymentService.adoptStripeCharge({
-        clientId: client._id,
-        stripeChargeId: ctx.stripeChargeId,
-        amount: ctx.amount,
-        paidAt: ctx.paidAt,
-        receiptUrl: ctx.receiptUrl,
-      });
-      if (adopted) {
-        return record(
-          event,
-          "processed",
-          `${client.name}: cargo conciliado con un pago registrado a mano`,
-          { stripeChargeId: ctx.stripeChargeId, paymentId: adopted._id }
-        );
-      }
-    }
-
-    // Cliente vinculado sin cobro abierto: es consumo del CRM (GoHighLevel),
-    // no una mensualidad. Se guarda igual para que ese dinero quede a la vista;
-    // si resultó ser mensualidad, se reclasifica desde la sección Consumo CRM.
-    if (ctx.stripeChargeId) {
-      const saved = await crmConsumptionService.record({
-        clientId: client._id,
-        clientName: client.name,
-        stripeCustomerId: ctx.stripeCustomerId,
-        stripeChargeId: ctx.stripeChargeId,
-        amount: ctx.amount,
-        currency: ctx.currency,
-        paidAt: ctx.paidAt,
-        description: ctx.description,
-        receiptUrl: ctx.receiptUrl,
-        source: "stripe_webhook",
-      });
-      return record(
-        event,
-        "processed",
-        `${client.name}: ${ctx.amount} ${ctx.currency} guardado como consumo CRM${saved.created ? "" : " (ya existía)"}`,
-        { stripeChargeId: ctx.stripeChargeId }
-      );
-    }
-    return record(
-      event,
-      "unmatched",
-      `${client.name} pagó ${ctx.amount} ${ctx.currency} pero no tiene cobros abiertos ni charge id`,
-      { stripeChargeId: undefined }
-    );
-  }
-
-  const { payment } = await paymentService.register({
-    invoiceId: invoice._id.toString(),
-    amount: ctx.amount,
-    paidAt: ctx.paidAt,
-    method: "stripe",
-    reference: ctx.stripeChargeId || event.id,
-    stripeChargeId: ctx.stripeChargeId || undefined,
-    source: "stripe",
-    registeredByName: "Stripe",
+  const r = await stripeCobrosService.aplicarCargo(client, cargo, {
+    registradoPor: "Stripe",
+    origen: "webhook",
+    invoiceIdHint: ctx.invoiceIdHint,
   });
 
-  return record(event, "processed", undefined, {
-    stripeChargeId: ctx.stripeChargeId || undefined,
-    paymentId: payment._id,
+  if (r.tipo === "duplicado") {
+    try {
+      await stripeCobrosService.avisarDuplicado(client, cargo, r.detalle);
+    } catch (error) {
+      console.error("[stripe] No se pudo avisar el posible duplicado:", (error as Error).message);
+    }
+    return record(event, "unmatched", `Posible cobro duplicado: ${r.detalle}`, {
+      stripeChargeId: ctx.stripeChargeId,
+      motivo: "posible_duplicado",
+      clientId: client._id,
+      stripeCustomerId: ctx.stripeCustomerId,
+    });
+  }
+
+  return record(event, r.tipo === "ya_aplicado" ? "skipped" : "processed", r.detalle, {
+    stripeChargeId: ctx.stripeChargeId,
+    paymentId: "paymentId" in r ? r.paymentId : undefined,
   });
 }
 

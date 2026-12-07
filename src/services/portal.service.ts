@@ -3,6 +3,7 @@ import { CustomError } from "../errors/customError.error";
 import { periodLabelEs, startOfDay } from "../utils/date.util";
 import { paymentSubmissionService } from "./paymentSubmission.service";
 import { stripeService } from "./stripe.service";
+import { stripeCobrosService } from "./stripe.cobros.service";
 
 const OPEN_STATUSES = ["pending", "partial", "overdue"];
 
@@ -66,8 +67,19 @@ async function getBilling(workspaceId: string) {
   );
   const totalPaid = Number(payments.reduce((acc, p) => acc + p.amount, 0).toFixed(2));
 
+  // CONTRATO 3: suscripción de Stripe y CRM aparte. Si Stripe falla, el portal igual carga.
+  let stripe: Awaited<ReturnType<typeof stripeCobrosService.suscripcionPortal>> | { vinculado: boolean; ultimosPagos: never[]; error: string };
+  try {
+    stripe = await stripeCobrosService.suscripcionPortal(client);
+  } catch (error) {
+    stripe = { vinculado: Boolean(client.stripeCustomerId), ultimosPagos: [], error: "No pudimos leer tu suscripción en este momento." };
+    console.error("[portal] Suscripción de Stripe:", (error as Error).message);
+  }
+  const cobroAutomatico = "estado" in stripe && ["active", "trialing", "past_due"].includes(String(stripe.estado));
+
   return {
     client: { id: client._id.toString(), name: client.name },
+    stripe,
     summary: {
       pendingBalance,
       totalPaid,
@@ -76,6 +88,8 @@ async function getBilling(workspaceId: string) {
       // El boton "Cambiar tarjeta" solo aparece si el cliente ya paga por
       // Stripe: sin customer no hay metodo de pago que actualizar.
       canUpdateCard: stripeService.isConfigured() && Boolean(client.stripeCustomerId),
+      // Con suscripción de servicio viva no se ofrece "Pagar con tarjeta": se cobraría dos veces.
+      cobroAutomatico,
     },
     invoices,
     payments,
@@ -103,6 +117,19 @@ async function createCheckoutSession(input: {
   const balance = Number(Math.max(invoice.amount - (invoice.paidAmount || 0), 0).toFixed(2));
   if (balance <= 0) throw new CustomError("Esta factura no tiene saldo pendiente", 409);
 
+  // Su suscripción ya cobra sola: un pago con tarjeta aparte sería un cobro duplicado.
+  const sub = await stripeCobrosService.cobroAutomatico(client);
+  if (sub) {
+    const tarjeta = sub.tarjeta ? ` a tu ${sub.tarjeta.marca.toUpperCase()} •••• ${sub.tarjeta.ultimos4}` : "";
+    throw new CustomError(
+      sub.estado === "past_due"
+        ? `Tu suscripción intentó cobrar${tarjeta} y no pasó. Actualiza tu tarjeta y Stripe reintenta el cobro solo; no hace falta pagar aparte.`
+        : `Tu mensualidad se cobra automáticamente el día ${sub.diaCobro}${tarjeta}. No hace falta pagar aparte.`,
+      409,
+      { codigo: "COBRO_AUTOMATICO" }
+    );
+  }
+
   const separator = input.returnUrl.includes("?") ? "&" : "?";
 
   return stripeService.createCheckoutSession({
@@ -124,7 +151,7 @@ async function createCheckoutSession(input: {
 async function createCardUpdateSession(input: { workspaceId: string; returnUrl: string }) {
   const client = await getClientForWorkspace(input.workspaceId);
   if (!client.stripeCustomerId) {
-    throw new CustomError("Este cliente aun no paga con tarjeta por Stripe", 409);
+    throw new CustomError("Este cliente aun no paga con tarjeta por Stripe", 404);
   }
   return stripeService.createCardUpdateSession(client.stripeCustomerId, input.returnUrl);
 }

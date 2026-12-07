@@ -28,7 +28,10 @@ export const listArchived = asyncHandler(async (req: AuthRequest, res: Response)
 });
 
 export const create = asyncHandler(async (req: AuthRequest, res: Response) => {
-  const client = await clientService.create(req.body as Partial<IClient>, req.user?._id);
+  const u = req.user;
+  const client = await clientService.create(req.body as Partial<IClient>, {
+    quien: u ? { userId: u._id, nombre: u.name || u.email, email: u.email, esSuperadmin: u.role === "superadmin" } : undefined,
+  });
   res.status(201).json(client);
 });
 

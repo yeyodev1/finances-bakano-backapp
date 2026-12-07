@@ -20,3 +20,13 @@ export const paginationSchema = {
 };
 
 export const dateSchema = z.coerce.date({ message: "Fecha inválida" });
+
+/**
+ * Fecha de calendario (inicio, baja, cobro): "AAAA-MM-DD" se guarda a mediodía de
+ * Ecuador (17:00Z). Con z.coerce.date quedaba a las 00:00Z y en Ecuador se veía el
+ * día anterior (bug del 6 dic que se mostraba 5 dic).
+ */
+export const dayDateSchema = z.preprocess(
+  (v) => (typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) ? `${v}T12:00:00-05:00` : v),
+  z.coerce.date({ message: "Fecha inválida" })
+);

@@ -9,7 +9,7 @@ export const list = asyncHandler(async (req: AuthRequest, res: Response) => {
 });
 
 export const register = asyncHandler(async (req: AuthRequest, res: Response) => {
-  const { invoiceId, amount, paidAt, method, reference, notes } = req.body;
+  const { invoiceId, amount, paidAt, method, reference, notes, confirmarExceso } = req.body;
 
   const result = await paymentService.register(
     {
@@ -19,6 +19,7 @@ export const register = asyncHandler(async (req: AuthRequest, res: Response) => 
       method,
       reference,
       notes,
+      confirmarExceso: confirmarExceso === true || confirmarExceso === "true",
       receipt: req.file?.buffer,
     },
     req.user

@@ -17,6 +17,11 @@ export interface IStripeEvent extends Document {
   detail?: string;
   stripeChargeId?: string;
   paymentId?: mongoose.Types.ObjectId;
+  /** Por qué está en la bandeja: sin cliente vinculado o posible cobro duplicado. */
+  motivo?: "sin_cliente" | "posible_duplicado" | null;
+  /** Cliente ya conocido (posible duplicado). */
+  clientId?: mongoose.Types.ObjectId | null;
+  stripeCustomerId?: string | null;
   processedAt: Date;
   createdAt: Date;
   updatedAt: Date;
@@ -30,6 +35,9 @@ const stripeEventSchema = new Schema<IStripeEvent>(
     detail: { type: String },
     stripeChargeId: { type: String, index: true },
     paymentId: { type: Schema.Types.ObjectId, ref: "Payment" },
+    motivo: { type: String, default: null },
+    clientId: { type: Schema.Types.ObjectId, ref: "Client", default: null },
+    stripeCustomerId: { type: String, default: null },
     processedAt: { type: Date, required: true },
   },
   { timestamps: true, versionKey: false }

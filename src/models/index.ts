@@ -1,5 +1,5 @@
 export { User, IUser } from "./user.model";
-export { Client, IClient, IClientSplit, IClientGuarantee } from "./client.model";
+export { Client, IClient, IClientSplit, IClientGuarantee, IClientAlta, PrimerPago } from "./client.model";
 export { ClientCategory, IClientCategory } from "./clientCategory.model";
 export { Invoice, IInvoice } from "./invoice.model";
 export { Payment, IPayment } from "./payment.model";

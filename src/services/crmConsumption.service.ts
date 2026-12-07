@@ -1,15 +1,48 @@
 import { FilterQuery } from "mongoose";
-import { AuditLog, CrmConsumption, ICrmConsumption, Payment } from "../models";
+import { AuditLog, CrmConsumption, ICrmConsumption, Invoice, Payment } from "../models";
 import { CustomError } from "../errors/customError.error";
 import { PaginatedResult } from "../types/finance.types";
 import { JwtPayload } from "../types/AuthRequest";
 import { startOfPeriod, endOfPeriod, isValidPeriod } from "../utils/date.util";
 import { paymentService } from "./payment.service";
 
-// shortcut: se clasifica por monto (recargas del CRM son de $1–$25); si aparece una recarga
-// de $50 o más, o una venta menor a eso, cambiar a detectar por la descripción del cargo.
+// shortcut: sin descripción ni producto que lo diga, un cargo menor a $50 se toma como CRM.
 export const CRM_MAX_AMOUNT = 50;
 export const isCrmCharge = (amount: number) => amount < CRM_MAX_AMOUNT;
+
+/** Recarga de la billetera del CRM (GoHighLevel): siempre es CRM, aunque coincida con una mensualidad. */
+const RECARGA_CRM = /auto-?recharge|wallet|sub-account/i;
+/** Productos del CRM en el Stripe de Bakano (revisado en prod, dic 2026): planes SaaS, WhatsApp, "PAGO CRM". */
+const PRODUCTO_CRM = /\bcrm\b|whatsapp|bakano (start|pro|growth)|lc phone|reselling/i;
+/** Productos de servicio: mensualidad de marketing, webs, automatizaciones, hosting, pagos únicos. */
+const PRODUCTO_SERVICIO = /servicio|mkt|pauta|web|automatizaci|hosting|servidor|pago [uú]nico/i;
+
+/**
+ * ¿El cargo es del CRM (recarga, plan o add-on) y no del servicio de Bakano?
+ * Lo que es CRM se guarda como consumo y NUNCA salda un cobro del servicio.
+ * Orden: recarga explícita > monto igual a la mensualidad del cliente (servicio) >
+ * producto del CRM > producto de servicio > monto menor a $50.
+ */
+export function esRecargaCrm(c: {
+  monto: number;
+  /** Descripción del cargo y líneas de su factura de Stripe. */
+  textos?: Array<string | null | undefined>;
+  /** Mensualidad y cuotas del cliente, si se conoce. */
+  mensualidades?: number[];
+}): boolean {
+  const texto = (c.textos || []).filter(Boolean).join(" · ");
+  if (RECARGA_CRM.test(texto)) return true;
+  if ((c.mensualidades || []).some((m) => m > 0 && Math.abs(m - c.monto) < 0.01)) return false;
+  if (PRODUCTO_CRM.test(texto)) return true;
+  if (PRODUCTO_SERVICIO.test(texto)) return false;
+  return isCrmCharge(c.monto);
+}
+
+/** Mensualidad y cuotas del cliente, para no tomar una mensualidad baja como recarga. */
+export function mensualidadesDe(client: { amount?: number; splits?: Array<{ amount: number }> } | null | undefined): number[] {
+  if (!client) return [];
+  return [client.amount || 0, ...(client.splits || []).map((s) => s.amount)].filter((m) => m > 0);
+}
 
 export interface CrmChargeInput {
   clientId: unknown;
@@ -27,7 +60,7 @@ export interface CrmChargeInput {
 /** Guarda un cargo como consumo CRM. Idempotente: si ya existe (acá o como Payment), no duplica. */
 async function record(input: CrmChargeInput): Promise<{ created: boolean; doc?: ICrmConsumption }> {
   const [asPayment, asConsumption] = await Promise.all([
-    Payment.findOne({ stripeChargeId: input.stripeChargeId }),
+    Payment.findOne({ $or: [{ stripeChargeId: input.stripeChargeId }, { reference: input.stripeChargeId }] }),
     CrmConsumption.findOne({ stripeChargeId: input.stripeChargeId }),
   ]);
   if (asPayment || asConsumption) return { created: false, doc: asConsumption || undefined };
@@ -171,4 +204,47 @@ async function remove(id: string, user?: JwtPayload) {
   return { message: "Consumo eliminado del registro" };
 }
 
-export const crmConsumptionService = { record, list, applyToInvoice, remove };
+/**
+ * Lo inverso de applyToInvoice: un cargo del CRM que se registró como pago del
+ * servicio vuelve a consumo CRM y su cobro se recalcula. Solo si el cobro sigue
+ * pagado completo sin ese pago (nunca deja un cobro pendiente por esto).
+ */
+async function reclassifyFromPayment(paymentId: string, user?: JwtPayload, motivo?: string) {
+  const payment = await Payment.findById(paymentId);
+  if (!payment) throw new CustomError("Pago no encontrado", 404);
+  const chargeId = payment.stripeChargeId || (/^ch_/.test(payment.reference || "") ? payment.reference : null);
+  if (!chargeId) throw new CustomError("Ese pago no tiene un cargo de Stripe: no es una recarga del CRM.", 400);
+
+  const invoice = await Invoice.findById(payment.invoiceId);
+  if (invoice && invoice.paidAmount - payment.amount < invoice.amount - 0.009) {
+    throw new CustomError(
+      `Si saco el pago de $${payment.amount}, el cobro ${invoice.period} de ${payment.clientName} queda pendiente: no lo reclasifico.`,
+      409
+    );
+  }
+
+  await paymentService.remove(String(payment._id), user, motivo || "Era una recarga del CRM, no el pago del servicio");
+  const doc = await CrmConsumption.create({
+    clientId: payment.clientId,
+    clientName: payment.clientName,
+    stripeChargeId: chargeId,
+    amount: payment.amount,
+    currency: payment.currency,
+    paidAt: payment.paidAt,
+    description: payment.notes || "Recarga CRM reclasificada desde un pago",
+    receiptUrl: payment.receiptUrl,
+    source: "stripe_import",
+  });
+
+  await AuditLog.create({
+    action: "crm.reclassified_from_payment",
+    entity: "CrmConsumption",
+    entityId: String(doc._id),
+    userId: user?._id,
+    userName: user?.name,
+    meta: { paymentId, stripeChargeId: chargeId, invoiceId: String(payment.invoiceId), amount: payment.amount, period: payment.period, motivo },
+  });
+  return doc;
+}
+
+export const crmConsumptionService = { record, list, applyToInvoice, remove, reclassifyFromPayment };
