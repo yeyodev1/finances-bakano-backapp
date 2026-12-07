@@ -14,8 +14,8 @@ import { StripeChargeRow, stripeService } from "./stripe.service";
  * una cortesía (solo superadmin), y siempre queda quién lo creó y desde dónde.
  */
 
-// Fase 1 del despliegue: se acepta sin exigirlo hasta que el MCP y el front lo manden.
-export const EXIGIR_PRIMER_PAGO = false;
+// Fase 3 (7 dic 2026): el front y el MCP ya mandan primerPago; sin él no hay alta.
+export const EXIGIR_PRIMER_PAGO = true;
 
 const dia = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "La fecha va como AAAA-MM-DD");
 
