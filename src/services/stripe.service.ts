@@ -229,6 +229,26 @@ async function listSubscriptions(customerId: string): Promise<StripeSubscription
   return out;
 }
 
+/** Todas las suscripciones vivas de la cuenta (solo lectura), para buscar repetidas en un mismo perfil. */
+async function allLiveSubscriptions() {
+  const stripe = getClient();
+  const out: Array<{ id: string; customerId: string; estado: string; producto: string; monto: number; intervalo: string | null; creada: Date }> = [];
+  for (const status of ["active", "trialing", "past_due"] as const) {
+    for await (const sub of stripe.subscriptions.list({ status, limit: 100 })) {
+      out.push({
+        id: sub.id,
+        customerId: typeof sub.customer === "string" ? sub.customer : sub.customer.id,
+        estado: sub.status,
+        producto: (await Promise.all(sub.items.data.map((i) => productName(stripe, i.price.product)))).join(" + "),
+        monto: sub.items.data.reduce((acc, i) => acc + ((i.price.unit_amount || 0) * (i.quantity || 1)) / 100, 0),
+        intervalo: sub.items.data[0]?.price?.recurring?.interval || null,
+        creada: new Date(sub.created * 1000),
+      });
+    }
+  }
+  return out;
+}
+
 /** Últimos cargos del perfil, de cualquier estado (el equipo también quiere ver los fallidos). */
 async function recentCharges(customerId: string, limit = 5): Promise<StripeChargeRow[]> {
   const { data } = await getClient().charges.list({ customer: customerId, limit });
@@ -378,6 +398,7 @@ async function createCardUpdateSession(
 }
 
 export const stripeService = {
+  allLiveSubscriptions,
   isConfigured,
   listCustomers,
   searchCustomers,
