@@ -641,6 +641,8 @@ async function cobroAutomatico(client: IClient) {
   return suscripcionDeServicio(subs, client);
 }
 
+export { cargoConLineas, enTandas };
+
 export const stripeCobrosService = {
   aplicarCargo,
   asegurarCobro,

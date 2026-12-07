@@ -71,6 +71,8 @@ export const mantenimiento = asyncHandler(async (req: AuthRequest, res: Response
   if (que === "cargos-en-referencia") return void res.status(200).json(await stripeMantenimientoService.cargosEnReferencia(aplicar));
   if (que === "recargas-crm") return void res.status(200).json(await stripeMantenimientoService.recargasComoPago(aplicar, req.user));
   if (que === "duplicados") return void res.status(200).json(await stripeMantenimientoService.reporteDuplicados());
+  if (que === "crm-en-servicio") return void res.status(200).json(await stripeMantenimientoService.crmEnServicio());
+  if (que === "suscripciones-repetidas") return void res.status(200).json(await stripeMantenimientoService.suscripcionesRepetidas());
   throw new CustomError("Mantenimiento desconocido", 404);
 });
 

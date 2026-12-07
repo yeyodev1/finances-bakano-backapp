@@ -3,6 +3,7 @@ import { JwtPayload } from "../types/AuthRequest";
 import { crmConsumptionService, esRecargaCrm, mensualidadesDe } from "./crmConsumption.service";
 import { cargoStripeDe } from "./payment.service";
 import { stripeService } from "./stripe.service";
+import { cargoConLineas, enTandas } from "./stripe.cobros.service";
 
 /**
  * Limpiezas de una sola vez para que no haya cobros duplicados (pedido de Diego,
@@ -91,6 +92,60 @@ async function recargasComoPago(aplicar = false, actor?: JwtPayload) {
 }
 
 /**
+ * Solo lectura: pagos del servicio que en Stripe son del CRM (plan BAKANO START/PRO,
+ * WhatsApp, recargas) aunque el cobro no esté pagado de más. Sacarlos deja el cobro
+ * pendiente, así que no se tocan solos: los decide una persona (Anderson Boscán, dic 2026).
+ */
+async function crmEnServicio() {
+  const pagos = await Payment.find({ stripeChargeId: { $regex: /^ch_/ } }).lean();
+  const clientes = new Map((await Client.find({ _id: { $in: pagos.map((p) => p.clientId) } }).lean()).map((c) => [String(c._id), c]));
+  const filas = await enTandas(pagos, 4, async (p) => {
+    const { cargo, lineas } = await cargoConLineas(p.stripeChargeId as string);
+    if (!cargo) return { pagoId: String(p._id), cliente: p.clientName, periodo: p.period, monto: p.amount, cargo: p.stripeChargeId, veredicto: "No pude leerlo en Stripe" };
+    const textos = [cargo.descripcion || "", ...lineas];
+    if (!esRecargaCrm({ monto: p.amount, textos, mensualidades: mensualidadesDe(clientes.get(String(p.clientId)) || null) })) return null;
+    return { pagoId: String(p._id), cliente: p.clientName, periodo: p.period, monto: p.amount, cargo: p.stripeChargeId, stripe: textos.filter(Boolean).join(" · "), veredicto: "CRM aplicado como pago del servicio" };
+  });
+  const lista = filas.filter(Boolean) as Array<{ cliente: string; monto: number }>;
+  const porCliente: Record<string, { pagos: number; total: number }> = {};
+  for (const f of lista) {
+    const k = f.cliente;
+    porCliente[k] = porCliente[k] || { pagos: 0, total: 0 };
+    porCliente[k].pagos++;
+    porCliente[k].total = Math.round((porCliente[k].total + f.monto) * 100) / 100;
+  }
+  return { revisados: pagos.length, encontrados: lista.length, porCliente, filas: lista };
+}
+
+/**
+ * Solo lectura: el mismo perfil de Stripe con dos o más suscripciones vivas del mismo
+ * producto y monto. Eso cobra dos veces cada mes; anularla se hace a mano en Stripe.
+ */
+async function suscripcionesRepetidas() {
+  const subs = await stripeService.allLiveSubscriptions();
+  const grupos = new Map<string, typeof subs>();
+  for (const s of subs) {
+    const k = [s.customerId, s.producto, s.monto, s.intervalo].join("|");
+    grupos.set(k, [...(grupos.get(k) || []), s]);
+  }
+  const repetidas = [...grupos.values()].filter((g) => g.length > 1);
+  const ids = repetidas.map((g) => g[0].customerId);
+  const clientes = await Client.find({ $or: [{ stripeCustomerId: { $in: ids } }, { stripeCustomerIds: { $in: ids } }] }).select("name stripeCustomerId stripeCustomerIds").lean();
+  return {
+    revisadas: subs.length,
+    filas: repetidas.map((g) => ({
+      customerId: g[0].customerId,
+      cliente: clientes.find((c) => c.stripeCustomerId === g[0].customerId || (c.stripeCustomerIds || []).includes(g[0].customerId))?.name || null,
+      producto: g[0].producto,
+      monto: g[0].monto,
+      intervalo: g[0].intervalo,
+      cobraDeMasPorPeriodo: Math.round(g[0].monto * (g.length - 1) * 100) / 100,
+      suscripciones: g.map((s) => ({ id: s.id, estado: s.estado, creada: s.creada, url: `https://dashboard.stripe.com/subscriptions/${s.id}` })),
+    })),
+  };
+}
+
+/**
  * Posibles duplicados hoy (solo lectura): dos cobros del mismo cliente y mes, cargos de
  * Stripe al mismo cliente por el mismo monto con menos de 3 días entre sí, y cobros
  * con más pagado que su monto.
@@ -152,4 +207,4 @@ async function reporteDuplicados() {
   };
 }
 
-export const stripeMantenimientoService = { cargosEnReferencia, recargasComoPago, reporteDuplicados };
+export const stripeMantenimientoService = { cargosEnReferencia, recargasComoPago, reporteDuplicados, crmEnServicio, suscripcionesRepetidas };
