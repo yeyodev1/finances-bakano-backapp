@@ -19,6 +19,8 @@ export type EstadoEnFinanzas = "ligado" | "pagado_a_mano" | "falta";
 export interface ClienteDelCargo {
   startDate: Date;
   isArchived?: boolean;
+  /** Última reactivación (vuelve tras una baja): también es reingreso. */
+  reactivadoEn?: Date | null;
 }
 
 export interface PagoDelCliente {
@@ -31,13 +33,14 @@ export interface PagoDelCliente {
 
 /**
  * - sin cliente en Finanzas → `sin_cliente`
- * - cliente dado de baja que vuelve a pagar → `reingreso`
+ * - cliente dado de baja que vuelve a pagar, o reactivado en el rango → `reingreso`
  * - cliente que empezó dentro del rango (con 3 días de margen) → `venta_nueva`
  * - el resto → `renovacion`
  */
 export function clasificarCargo(cliente: ClienteDelCargo | null, desde: Date): TipoCargo {
   if (!cliente) return "sin_cliente";
   if (cliente.isArchived) return "reingreso";
+  if (cliente.reactivadoEn && new Date(cliente.reactivadoEn).getTime() >= desde.getTime() - 3 * DIA) return "reingreso";
   if (new Date(cliente.startDate).getTime() >= desde.getTime() - 3 * DIA) return "venta_nueva";
   return "renovacion";
 }
@@ -84,4 +87,32 @@ export function rangoEcuador(desdeTxt: string | undefined, hastaTxt: string | un
   if (desde > hasta) throw new Error("`desde` es después de `hasta`.");
   if (hasta.getTime() - desde.getTime() > DIAS_MAXIMOS * DIA) throw new Error(`Máximo ${DIAS_MAXIMOS} días por consulta.`);
   return { desde, hasta };
+}
+
+/** Nombre comparable: sin tildes, mayúsculas, espacios ni signos ("Donatus " = "DONATUS"). */
+export function nombreComparable(t: string | null | undefined): string {
+  return String(t || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "");
+}
+
+/**
+ * Cargo sin cliente por Stripe: ¿hay UN pago a mano (método stripe, sin cargo ligado)
+ * del mismo monto y fecha? Entonces el cargo es de ese cliente (Ale Barreto, Tequecrunchese).
+ */
+export function pagoAManoDelCargo<T extends PagoDelCliente & { method?: string; clientId: unknown }>(
+  cargo: { monto: number; fecha: Date },
+  pagos: T[]
+): T | null {
+  const candidatos = pagos.filter(
+    (p) =>
+      p.method === "stripe" &&
+      !(p.stripeChargeId || "").startsWith("ch_") &&
+      !(p.reference || "").startsWith("ch_") &&
+      Math.abs(p.amount - cargo.monto) <= TOLERANCIA_MONTO &&
+      Math.abs(new Date(p.paidAt).getTime() - new Date(cargo.fecha).getTime()) <= TOLERANCIA_DIAS * DIA
+  );
+  return candidatos.length === 1 ? candidatos[0] : null;
 }

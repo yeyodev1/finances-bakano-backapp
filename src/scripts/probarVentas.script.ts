@@ -1,6 +1,6 @@
 // Auto-chequeo de las reglas de ventas_cerradas (sin base ni Stripe). `pnpm probar:ventas`
 import assert from "node:assert/strict";
-import { clasificarCargo, enFinanzas, rangoEcuador } from "../services/mcp.ventas.reglas";
+import { clasificarCargo, enFinanzas, nombreComparable, pagoAManoDelCargo, rangoEcuador } from "../services/mcp.ventas.reglas";
 
 const d = (t: string) => new Date(`${t}T12:00:00-05:00`);
 const desde = new Date("2026-11-30T00:00:00-05:00");
@@ -11,6 +11,19 @@ assert.equal(clasificarCargo({ startDate: d("2026-08-04"), isArchived: true }, d
 assert.equal(clasificarCargo({ startDate: d("2026-12-01") }, desde), "venta_nueva"); // SIACON
 assert.equal(clasificarCargo({ startDate: d("2026-11-28") }, desde), "venta_nueva"); // 2 días antes: margen de 3
 assert.equal(clasificarCargo({ startDate: d("2026-06-10") }, desde), "renovacion"); // FILTT
+
+// Donatus ya reactivado (8 dic): sigue siendo reingreso; reactivado hace meses no.
+assert.equal(clasificarCargo({ startDate: d("2026-08-04"), reactivadoEn: d("2026-12-09") }, desde), "reingreso");
+assert.equal(clasificarCargo({ startDate: d("2026-08-04"), reactivadoEn: d("2026-09-01") }, desde), "renovacion");
+assert.equal(nombreComparable("Donatus "), nombreComparable("DONATUS"));
+assert.equal(nombreComparable("ALEBARRETOSTUDIO"), nombreComparable("Ale Barreto Studio"));
+
+// Cargo sin cliente por Stripe → el pago a mano (método stripe) del mismo monto y fecha.
+const manual = (id: string, monto: number, dia: string, extra = {}) => ({ id, clientId: id, amount: monto, paidAt: d(dia), method: "stripe", ...extra });
+assert.equal(pagoAManoDelCargo({ monto: 500, fecha: d("2026-12-03") }, [manual("ale", 500, "2026-12-03")])?.id, "ale");
+assert.equal(pagoAManoDelCargo({ monto: 500, fecha: d("2026-12-03") }, [manual("a", 500, "2026-12-03"), manual("b", 500, "2026-12-04")]), null); // ambiguo
+assert.equal(pagoAManoDelCargo({ monto: 500, fecha: d("2026-12-03") }, [manual("t", 500, "2026-12-03", { method: "transferencia" })]), null);
+assert.equal(pagoAManoDelCargo({ monto: 500, fecha: d("2026-12-03") }, [manual("l", 500, "2026-12-03", { stripeChargeId: "ch_otro" })]), null);
 
 // ¿Está en Finanzas?
 const cargo = { id: "ch_1", monto: 450, fecha: d("2026-12-01") };
