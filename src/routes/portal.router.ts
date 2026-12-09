@@ -31,6 +31,8 @@ portalRouter.post("/mcp/anular-pago", portalController.mcpAnularPago);
 portalRouter.post("/mcp/clientes", portalController.mcpCrearCliente);
 portalRouter.get("/mcp/actor", portalController.mcpActor);
 portalRouter.post("/mcp/comprobantes", portalController.mcpComprobante);
+portalRouter.get("/mcp/ventas", portalController.mcpVentas);
+portalRouter.post("/mcp/reactivar", portalController.mcpReactivar);
 portalRouter.get("/workspaces/:workspaceId/billing", portalController.billing);
 portalRouter.post(
   "/workspaces/:workspaceId/checkout-session",
