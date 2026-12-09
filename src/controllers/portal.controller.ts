@@ -5,6 +5,7 @@ import { CustomError } from "../errors/customError.error";
 import { portalService } from "../services/portal.service";
 import { paymentSubmissionService } from "../services/paymentSubmission.service";
 import { mcpService } from "../services/mcp.service";
+import { mcpVentasService } from "../services/mcp.ventas.service";
 
 /** Endpoints consumidos SOLO por metrics-backapp (x-metrics-key), nunca por navegadores. */
 
@@ -129,4 +130,13 @@ export const mcpMontos = asyncHandler(async (req: Request, res: Response) => {
 
 export const mcpAnularPago = asyncHandler(async (req: Request, res: Response) => {
   res.status(200).json(await mcpService.anularPago(actorEmail(req), req.body || {}, esSuperadminMetrics(req)));
+});
+
+export const mcpVentas = asyncHandler(async (req: Request, res: Response) => {
+  const q = req.query as Record<string, string | undefined>;
+  res.status(200).json(await mcpVentasService.ventas(actorEmail(req), { desde: q.desde, hasta: q.hasta }, esSuperadminMetrics(req)));
+});
+
+export const mcpReactivar = asyncHandler(async (req: Request, res: Response) => {
+  res.status(200).json(await mcpVentasService.reactivar(actorEmail(req), req.body || {}, esSuperadminMetrics(req)));
 });
