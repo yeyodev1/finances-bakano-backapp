@@ -140,3 +140,7 @@ export const mcpVentas = asyncHandler(async (req: Request, res: Response) => {
 export const mcpReactivar = asyncHandler(async (req: Request, res: Response) => {
   res.status(200).json(await mcpVentasService.reactivar(actorEmail(req), req.body || {}, esSuperadminMetrics(req)));
 });
+
+export const mcpAsignarStripe = asyncHandler(async (req: Request, res: Response) => {
+  res.status(200).json(await mcpVentasService.asignarStripe(actorEmail(req), req.body || {}, esSuperadminMetrics(req)));
+});
